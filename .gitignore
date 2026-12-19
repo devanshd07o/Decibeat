@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+src-tauri/target/
+
+# Tauri / OS generated
+src-tauri/gen/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment / secrets (never commit)
+.env
+.env.*
+!.env.example
+
+# Editor / logs
+*.log
+.vscode/*
+!.vscode/extensions.json
+.idea/

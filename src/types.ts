@@ -1,0 +1,132 @@
+export type LanguageMode =
+  | "hinglish_roman"
+  | "hinglish_devanagari"
+  | "english"
+  | "hindi";
+
+export type DictationPhase = "idle" | "recording" | "refining" | "error";
+
+export type ViewId =
+  | "studio"
+  | "archive"
+  | "dictionary"
+  | "snippets"
+  | "styles"
+  | "insights"
+  | "scratchpad"
+  | "transforms"
+  | "engine";
+
+export type HandleStyle = "bump" | "capsule";
+export type HandleEdge = "top" | "bottom" | "left" | "right";
+
+export interface AppSettings {
+  languageMode: LanguageMode;
+  primaryModel: string;
+  fallbackModel: string;
+  groqEnabled: boolean;
+  groqModel: string;
+  groqFallbackModel: string;
+  groqSttModel: string;
+  hotkey: string;
+  dictionary: string[];
+  autoPaste: boolean;
+  overlayEnabled: boolean;
+  handleStyle: HandleStyle;
+  handleEdge: HandleEdge;
+  autoHideFullscreen: boolean;
+  overlayX: number | null;
+  overlayY: number | null;
+}
+
+export interface KeyStatus {
+  configured: boolean;
+  keyCount: number;
+  previews: string[];
+  source: "vault" | "env" | "none" | string;
+}
+
+export interface VaultStatus {
+  gemini: KeyStatus;
+  groq: KeyStatus;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  source: string;
+  message: string;
+}
+
+export interface DictationStatus {
+  phase: DictationPhase;
+  lastError: string | null;
+  targetWindowTitle: string | null;
+  activeStyleName: string | null;
+  recordingElapsedMs: number;
+  audioLevel: number;
+  canRetryLast: boolean;
+}
+
+export interface HistoryEntry {
+  id: number;
+  timestampMs: number;
+  durationMs: number;
+  latencyMs: number;
+  modelUsed: string;
+  languageLabel: string;
+  targetApp: string;
+  styleName: string;
+  rawText: string;
+  refinedText: string;
+  pasted: boolean;
+  dismissed: boolean;
+}
+
+export interface SnippetRule {
+  id: number;
+  trigger: string;
+  expansion: string;
+}
+
+export interface AppStyleProfile {
+  id: number;
+  name: string;
+  appKeywords: string;
+  instruction: string;
+  enabled: boolean;
+}
+
+export interface UsageStats {
+  totalWords: number;
+  totalSessions: number;
+  avgLatencyMs: number;
+  estimatedMinutesSaved: number;
+  streakDays: number;
+}
+
+export interface WorkspaceSnapshot {
+  history: HistoryEntry[];
+  snippets: SnippetRule[];
+  styles: AppStyleProfile[];
+  stats: UsageStats;
+}
+
+export interface BootstrapPayload {
+  appName: string;
+  version: string;
+  os: string;
+  arch: string;
+  processId: number;
+  uptimeMs: number;
+  autostartEnabled: boolean;
+  settings: AppSettings;
+  vault: VaultStatus;
+  status: DictationStatus;
+  workspace: WorkspaceSnapshot;
+  availableGeminiModels: string[];
+  availableGroqModels: string[];
+  availableHotkeys: string[];
+}

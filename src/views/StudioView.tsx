@@ -1,0 +1,241 @@
+import { useMemo } from "react";
+import { AcousticStage } from "../components/AcousticStage";
+import { CodeIcon, MailIcon, MessageIcon, SearchIcon } from "../components/Icons";
+import { TimelineRow } from "../components/TimelineRow";
+import type {
+  AppSettings,
+  AppStyleProfile,
+  DictationPhase,
+  DictationStatus,
+  HistoryEntry,
+  ViewId,
+  WorkspaceSnapshot,
+} from "../types";
+
+const DAY_LETTERS = ["S", "M", "T", "W", "T", "F", "S"];
+
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+function toneIcon(name: string) {
+  const lower = name.toLowerCase();
+  if (lower.includes("mail") || lower.includes("doc")) return MailIcon;
+  if (lower.includes("code") || lower.includes("term") || lower.includes("dev")) return CodeIcon;
+  return MessageIcon;
+}
+
+function toneShortName(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.includes("messag") || lower.includes("chat")) return "Chat";
+  if (lower.includes("mail") || lower.includes("doc")) return "Email";
+  if (lower.includes("code") || lower.includes("term")) return "Code";
+  return name.split(/\s+/)[0] ?? name;
+}
+
+export function StudioView({
+  phase,
+  anyReady,
+  recordSeconds,
+  status,
+  settings,
+  workspace,
+  busy,
+  copiedId,
+  expandedRawId,
+  onToggleDictation,
+  onCancelDictation,
+  onPersistSettings,
+  onOpenView,
+  onSearchJump,
+  onToggleStyle,
+  onCopy,
+  onToggleRaw,
+  onToggleDismiss,
+}: {
+  phase: DictationPhase;
+  anyReady: boolean;
+  recordSeconds: number;
+  status: DictationStatus | null;
+  settings: AppSettings | null;
+  workspace: WorkspaceSnapshot;
+  busy: string | null;
+  copiedId: number | null;
+  expandedRawId: number | null;
+  onToggleDictation: () => void;
+  onCancelDictation: () => void;
+  onPersistSettings: (patch: Partial<AppSettings>, notice?: string) => void;
+  onOpenView: (view: ViewId) => void;
+  onSearchJump: (query: string) => void;
+  onToggleStyle: (st: AppStyleProfile) => void;
+  onCopy: (entry: HistoryEntry) => void;
+  onToggleRaw: (id: number) => void;
+  onToggleDismiss: (entry: HistoryEntry) => void;
+}) {
+  const weeklyBars = useMemo(() => {
+    const now = new Date();
+    const startToday = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+    ).getTime();
+    const buckets = Array.from({ length: 7 }, (_, idx) => {
+      const offsetDays = 6 - idx;
+      const dayStart = startToday - offsetDays * 86_400_000;
+      const dayEnd = dayStart + 86_400_000;
+      const label = DAY_LETTERS[new Date(dayStart).getDay()] ?? "";
+      return { dayStart, dayEnd, label, words: 0, isToday: offsetDays === 0 };
+    });
+    for (const h of workspace.history) {
+      if (h.dismissed) continue;
+      for (const b of buckets) {
+        if (h.timestampMs >= b.dayStart && h.timestampMs < b.dayEnd) {
+          b.words += countWords(h.refinedText);
+          break;
+        }
+      }
+    }
+    const maxWords = Math.max(...buckets.map((b) => b.words), 1);
+    const totalWeekWords = buckets.reduce((acc, b) => acc + b.words, 0);
+    return { buckets, maxWords, totalWeekWords };
+  }, [workspace.history]);
+
+  const recentNotes = useMemo(
+    () => workspace.history.filter((h) => !h.dismissed).slice(0, 5),
+    [workspace.history],
+  );
+
+  const primaryStyles = workspace.styles.slice(0, 3);
+
+  return (
+    <div className="studio-grid">
+      <section className="feed-pane" aria-label="Recent dictations">
+        <div className="greet-block">
+          <h1 className="greet-title">
+            {anyReady ? "Speak freely." : "Connect a key to begin."}
+          </h1>
+          <p className="greet-sub">
+            {anyReady
+              ? "Your words land cleanly wherever you type."
+              : "Add a Gemini or Groq key in Preferences to activate dictation."}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          className="search-trigger"
+          onClick={() => {
+            onSearchJump("");
+            onOpenView("archive");
+          }}
+        >
+          <SearchIcon />
+          <span>Search recent dictations or target app…</span>
+        </button>
+
+        <div className="notes-stack">
+          {recentNotes.length === 0 ? (
+            <div className="glass-card empty-card">
+              <p className="empty-title">No dictations yet</p>
+              <p className="empty-copy">
+                Focus any app and press <strong>{settings?.hotkey ?? "Ctrl+Shift+Space"}</strong>{" "}
+                or hover the translucent edge bump to speak.
+              </p>
+            </div>
+          ) : (
+            recentNotes.map((entry) => (
+              <TimelineRow
+                key={entry.id}
+                entry={entry}
+                copied={copiedId === entry.id}
+                expandedRaw={expandedRawId === entry.id}
+                compact
+                onCopy={onCopy}
+                onToggleRaw={onToggleRaw}
+                onToggleDismiss={onToggleDismiss}
+              />
+            ))
+          )}
+        </div>
+      </section>
+
+      <aside className="command-deck" aria-label="Voice instrument deck">
+        <AcousticStage
+          phase={phase}
+          audioLevel={status?.audioLevel ?? 0}
+          recordSeconds={recordSeconds}
+          hotkey={settings?.hotkey ?? "Ctrl+Shift+Space"}
+          languageMode={settings?.languageMode ?? "hinglish_roman"}
+          busy={!settings || busy === "settings"}
+          activeStyleName={status?.activeStyleName ?? null}
+          onToggleDictation={onToggleDictation}
+          onCancelDictation={onCancelDictation}
+          onSelectLanguage={(mode) => onPersistSettings({ languageMode: mode })}
+        />
+
+        <div className="rhythm-card">
+          <div className="rhythm-head">
+            <div>
+              <span className="rhythm-val">
+                {weeklyBars.totalWeekWords.toLocaleString()}
+              </span>
+              <span className="rhythm-label">words this week</span>
+            </div>
+            <div className="rhythm-meta">
+              {workspace.stats.streakDays > 0 && (
+                <span>{workspace.stats.streakDays}d streak</span>
+              )}
+              {workspace.stats.avgLatencyMs > 0 && (
+                <span>{workspace.stats.avgLatencyMs} ms</span>
+              )}
+            </div>
+          </div>
+
+          <div className="bars-7" aria-hidden="true">
+            {weeklyBars.buckets.map((b, idx) => {
+              const pct = b.words > 0 ? Math.max(16, Math.round((b.words / weeklyBars.maxWords) * 100)) : 12;
+              return (
+                <div key={b.dayStart} className="bar-slot">
+                  <div
+                    className={
+                      b.isToday && b.words > 0
+                        ? "bar-fill bar-fill--today"
+                        : b.words > 0
+                          ? "bar-fill bar-fill--active"
+                          : "bar-fill"
+                    }
+                    style={{ height: `${pct}%`, animationDelay: `${idx * 45}ms` }}
+                  />
+                  <span className={b.isToday ? "bar-day bar-day--today" : "bar-day"}>
+                    {b.label}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {primaryStyles.length > 0 && (
+          <div className="tone-row" role="group" aria-label="Context styles">
+            {primaryStyles.map((st) => {
+              const Icon = toneIcon(st.name);
+              return (
+                <button
+                  key={st.id}
+                  type="button"
+                  className={st.enabled ? "tone-tile tone-tile--on" : "tone-tile"}
+                  aria-pressed={st.enabled}
+                  onClick={() => onToggleStyle(st)}
+                >
+                  <Icon />
+                  <span>{toneShortName(st.name)}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}
