@@ -74,8 +74,8 @@
         label: "Research · Editor untouched",
         target: "document",
         text: "Existing draft text stays completely untouched while you look something up.",
-        reply: "Salted iterative SHA-256 stores only a one-way hash inside Windows Credential Manager — your passphrase is never written as plaintext.",
-        spoken: "“Local passphrase safety kaise store hoti hai?”",
+        reply: "Only Computer Control requires Google sign-in. Decibeat checks your name and verified email for this session.",
+        spoken: "“Google sign-in kab chahiye?”",
       },
     };
 
