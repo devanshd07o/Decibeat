@@ -48,6 +48,9 @@
   --teal-border: rgba(13, 124, 123, 0.28);
   --teal-ring: rgba(13, 124, 123, 0.22);
   --wave-bar: #6fd3d2;
+  --wave-mark: rgba(111, 211, 210, 0.28);
+  --wave-ripple: rgba(13, 124, 123, 0.055);
+  --dot-mineral: rgba(13, 124, 123, 0.11);
   --aqua: #0ea5e9;
 
   /* Hairline borders */

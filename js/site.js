@@ -1,6 +1,6 @@
 /* Decibeat website interactions: mobile menu, 4-mode demo simulator,
  * output script switcher, edge-bar placement, synced companion showcase,
- * screenshot slider (with keyboard support), and SHA-256 hash copy. */
+ * screenshot slider (with keyboard support), and app previews. */
 
 (() => {
   if (typeof window.hydrateIcons === "function") window.hydrateIcons();
@@ -71,7 +71,7 @@
       },
       research: {
         pane: "document",
-        label: "Research · Editor untouched",
+        label: "Quick Notes · Editor untouched",
         target: "document",
         text: "Existing draft text stays completely untouched while you look something up.",
         reply: "Only Computer Control requires Google sign-in. Decibeat checks your name and verified email for this session.",
@@ -322,37 +322,37 @@
   const tourImg = document.getElementById("tour-shot");
   if (tourSection && tourImg) {
     const SLIDES = [
-      {
-        src: "assets/screens/desk.webp",
-        alt: "Decibeat Desk showing the four-mode switcher, recent dictations, and Tempo companion",
-        title: "01 · Desk",
-        desc: "Switch between Dictate, Action, Control, and Research, pick the output script, and scroll history while the command panel stays fixed.",
-      },
-      {
-        src: "assets/screens/macros.webp",
-        alt: "Decibeat Macros showing local offline slash command expansion",
-        title: "02 · Macros",
-        desc: "Say or type /signature or your own trigger. Rust expands the saved text locally with zero AI calls and editable [PLACEHOLDER] fallbacks.",
-      },
-      {
-        src: "assets/screens/control.webp",
-        alt: "Decibeat Control panel with Start Menu app discovery and saved apps",
-        title: "03 · Control",
-        desc: "Search installed Start Menu apps by name, assign spoken aliases or URLs, and inspect recent actions. No shell spawning, no file deletion.",
-      },
-      {
-        src: "assets/screens/research.webp",
-        alt: "Decibeat Research view with a 30-day rolling archive and pinned notes",
-        title: "04 · Research",
-        desc: "Ask private questions beside your companion without touching the active window. Unpinned notes expire after 30 days; pinned notes stay.",
-      },
-      {
-        src: "assets/screens/tour.webp",
-        alt: "Decibeat 12-card interactive first-launch tour",
-        title: "05 · First-launch tour",
-        desc: "Preferences stays at 4 essentials. A separate 12-card interactive tour runs once on first launch to walk through every mode and safety control.",
-      },
-    ];
+    {
+        "src": "assets/screens/desk-058.webp",
+        "alt": "Decibeat Desk",
+        "title": "01 · Desk",
+        "desc": "Choose a language, start dictation and revisit recent text."
+    },
+    {
+        "src": "assets/screens/phrases-058.webp",
+        "alt": "Decibeat Saved Phrases",
+        "title": "02 · Saved Phrases",
+        "desc": "Turn a short trigger into a reply you often send."
+    },
+    {
+        "src": "assets/screens/dictionary-058.webp",
+        "alt": "Decibeat Dictionary",
+        "title": "03 · Dictionary",
+        "desc": "Add the names and technical terms you use most."
+    },
+    {
+        "src": "assets/screens/shortcuts-058.webp",
+        "alt": "Decibeat Shortcuts",
+        "title": "04 · Shortcuts",
+        "desc": "Pick shortcuts for recording, switching languages and changing modes."
+    },
+    {
+        "src": "assets/screens/setup-058.webp",
+        "alt": "Decibeat Setup",
+        "title": "05 · Setup",
+        "desc": "Compare sample sentences before connecting your own provider."
+    }
+];
 
     let activeIdx = 0;
     const titleEl = document.getElementById("tour-slide-title");
@@ -394,26 +394,4 @@
     showSlide(0);
   }
 
-  // 6. Copy SHA-256 build checksum helper
-  const copyBtn = document.getElementById("btn-copy-hash");
-  const hashBox = document.getElementById("build-hash");
-  const copyStatus = document.getElementById("copy-status");
-  if (copyBtn && hashBox) {
-    copyBtn.addEventListener("click", async () => {
-      const value = hashBox.textContent.trim();
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-        if (copyStatus) copyStatus.textContent = "Clipboard API unavailable — select text above to copy.";
-        return;
-      }
-      try {
-        await navigator.clipboard.writeText(value);
-        if (copyStatus) copyStatus.textContent = "Copied build checksum to clipboard.";
-        window.setTimeout(() => {
-          if (copyStatus) copyStatus.textContent = "";
-        }, 2400);
-      } catch (err) {
-        if (copyStatus) copyStatus.textContent = "Copy blocked by browser — select text above to copy manually.";
-      }
-    });
-  }
 })();
