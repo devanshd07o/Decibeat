@@ -7,7 +7,7 @@ static EQUIPPED: AtomicU64 = AtomicU64::new(0);
 pub const RANKS: [u32; 5] = [0, 30, 90, 180, 300];
 const MONTH: u64 = 30 * 86_400_000;
 
-fn local_day(ms: u64) -> i32 {
+pub(crate) fn local_day(ms: u64) -> i32 {
     let date = time::OffsetDateTime::from_unix_timestamp((ms / 1000) as i64)
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     let offset = time::UtcOffset::local_offset_at(date).unwrap_or(time::UtcOffset::UTC);

@@ -265,3 +265,12 @@ export function PanelLeftIcon(props: IconProps) {
     </SvgIcon>
   );
 }
+
+export function KeyboardIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <rect width="20" height="14" x="2" y="5" rx="2.5" />
+      <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15h8" />
+    </SvgIcon>
+  );
+}

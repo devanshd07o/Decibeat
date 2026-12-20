@@ -6,7 +6,35 @@ import type { HistoryEntry, PetProgress } from "../types";
 const names = ["Tempo", "Lyra", "Riff", "Orion", "Zenith"];
 const ranks = ["Rookie", "Scout", "Pilot", "Guardian", "Legend"];
 const goals = [0, 30, 90, 180, 300];
-const perks = ["", "Copy latest", "Copy original", "Copy last 3", "Copy today"];
+const PET_ABILITIES: { label: string; action: "latest" | "bullets" | "raw" | "wordcount" | "last3" | "rawclean" | "today" | "todaystat" | "all" | "export" }[][] = [
+  [
+    { label: "Copy latest", action: "latest" },
+    { label: "Copy as bullets", action: "bullets" },
+  ],
+  [
+    { label: "Copy original", action: "raw" },
+    { label: "Word count", action: "wordcount" },
+  ],
+  [
+    { label: "Copy last 3", action: "last3" },
+    { label: "Raw + clean", action: "rawclean" },
+  ],
+  [
+    { label: "Copy today", action: "today" },
+    { label: "Today summary", action: "todaystat" },
+  ],
+  [
+    { label: "Copy all", action: "all" },
+    { label: "Export today (.md)", action: "export" },
+  ],
+];
+const PET_TRAITS = [
+  "Double-hop laugh",
+  "Twinkle spin",
+  "Rock-tilt laugh",
+  "Orbital visor nod",
+  "Royal crown hover",
+];
 
 const day = 86400000;
 const calendarDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
@@ -38,10 +66,12 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
   const start = until[4] ? localDay(until[4] - 30 * day) : today - 30;
   const count = [...days].filter(d => d > start).length;
   const renewed = start > today;
-  const level = until[4] ? 5 : Math.min(4, goals.filter(goal => xp >= goal).length);
+  const unlockedZenith = until[4] > now;
+  const level = unlockedZenith ? 5 : Math.min(4, goals.filter(g => xp >= g).length);
   const next = goals[level];
   const remaining = Math.max(0, goal - count);
-  const target = renewed ? "Zenith renewed" : !remaining ? "Zenith unlocked" :
+  const target = unlockedZenith && renewed ? "Zenith renewed" : unlockedZenith ? "Zenith unlocked" :
+    !remaining ? (until[4] ? "Dictate or win to renew Zenith" : "Dictate or win to unlock Zenith") :
     `${remaining} more ${remaining === 1 ? "day" : "days"} to ${until[4] ? "renew " : ""}Zenith`;
   const available = (i: number) => !i || until[i] > now;
   const pet = available(selected) ? selected : 0;
@@ -85,11 +115,40 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
     }
   }
 
-  async function copy(i: number) {
+  async function runAbility(action: (typeof PET_ABILITIES)[number][number]["action"]) {
     const notes = history.filter(h => !h.dismissed);
-    const text = i === 2 ? notes[0]?.rawText : (i === 4
-      ? notes.filter(h => h.timestampMs >= new Date().setHours(0, 0, 0, 0))
-      : notes.slice(0, i === 3 ? 3 : 1)).map(h => h.refinedText).join("\n\n");
+    const todayNotes = notes.filter(h => h.timestampMs >= new Date().setHours(0, 0, 0, 0));
+    const words = (text: string) => text.trim() ? text.trim().split(/\s+/).length : 0;
+    if (action === "wordcount") {
+      if (!notes[0]) return say("No dictations yet.");
+      return say(`Latest: ${words(notes[0].refinedText)} words.`);
+    }
+    if (action === "todaystat") {
+      const total = todayNotes.reduce((sum, h) => sum + words(h.refinedText), 0);
+      return say(`Today: ${todayNotes.length} captures · ${total} words.`);
+    }
+    if (action === "export") {
+      if (!todayNotes.length) return say("No dictations today.");
+      const md = todayNotes
+        .map(h => `### ${new Date(h.timestampMs).toLocaleTimeString()} (${h.targetApp})\n\n${h.refinedText}\n`)
+        .join("\n---\n\n");
+      const blob = new Blob([`# Decibeat Today\n\n${md}`], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "decibeat-today.md";
+      a.click();
+      URL.revokeObjectURL(url);
+      return say(`Exported ${todayNotes.length} capture${todayNotes.length === 1 ? "" : "s"}.`);
+    }
+    let text = "";
+    if (action === "latest") text = notes[0]?.refinedText ?? "";
+    else if (action === "bullets") text = notes.slice(0, 5).map(h => `- ${h.refinedText}`).join("\n");
+    else if (action === "raw") text = notes[0]?.rawText ?? "";
+    else if (action === "last3") text = notes.slice(0, 3).map(h => h.refinedText).join("\n\n");
+    else if (action === "rawclean") text = notes[0] ? `Raw: ${notes[0].rawText}\n\nClean: ${notes[0].refinedText}` : "";
+    else if (action === "today") text = todayNotes.map(h => h.refinedText).join("\n\n");
+    else if (action === "all") text = notes.map(h => h.refinedText).join("\n\n");
     if (!text) return say("No matching dictations.");
     try { await navigator.clipboard.writeText(text); say("Copied."); }
     catch { say("Couldn't copy. Try again."); }
@@ -129,26 +188,29 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
           <h2>Pets & play</h2>
           <button className="btn-ghost-round" aria-label="Close" onClick={() => dialog.current?.close()}><XIcon /></button>
         </div>
-        <p>{enabled ? "Hover over the top bar. Click your pet to record, then click again to finish. Click the strip above your pet to tuck it away in Decibeat." : "Enable the top bar to use your pet for dictation."}</p>
+        <p>{enabled ? "Hover over the edge bar. Click your pet to record, then click again to finish. Click the strip beside your pet to tuck it away in Decibeat." : "Enable the edge bar to use your pet for dictation."}</p>
         <div className="pet-list">
           {names.map((name, i) => (
             <button type="button" key={name} disabled={busy || !available(i)}
-              aria-pressed={pet === i} onClick={() => void update(i)}>
+              aria-pressed={pet === i} data-tip={PET_TRAITS[i]} onClick={() => void update(i)}>
               {avatar(i)}{name}
-              <small>{!i ? "Always" : available(i) ? `${Math.ceil((until[i]-now)/86400000)}d left` : i === 4 ? `${remaining} days` : xp < goals[i] ? `${goals[i]} XP` : "Renew"}</small>
+              <small>{!i ? "Always" : available(i) ? `${Math.ceil((until[i]-now)/86400000)}d left` : i === 4 ? (remaining ? `${remaining} days` : "Renew") : xp < goals[i] ? `${goals[i]} XP` : "Renew"}</small>
             </button>
           ))}
         </div>
         <p>Earn 5 XP per dictation or 10 per win, plus 15 for your first activity each day. Pets last 30 days. One win renews Lyra, Riff and Orion.</p>
         <p>Unlock Zenith with 300 XP and 15 active days in 30. Any 7 active days in the next term renew access for 30 more days.</p>
-        {!enabled && <button className="btn" onClick={onEnable}>Enable pets on the top bar</button>}
+        {!enabled && <button className="btn" onClick={onEnable}>Enable pets on the edge bar</button>}
         <button className="btn beat-game" data-hit={beat === "Tap!"} disabled={busy} onClick={tap}>
           {beat}
         </button>
-        <span role="status">{message || `Level ${level} · ${xp} XP`}</span>
+        <span role="status">{message || `Level ${level} · ${xp} XP · ${PET_TRAITS[pet]}`}</span>
         <div className="actions-inline">
-          {perks.map((perk,i) => i > 0 && available(i) &&
-            <button className="btn-link" key={i} onClick={() => void copy(i)}>{perk}</button>)}
+          {PET_ABILITIES[pet].map((ability) => (
+            <button key={ability.action} type="button" className="btn-link" onClick={() => void runAbility(ability.action)}>
+              {ability.label}
+            </button>
+          ))}
         </div>
       </dialog>
     </>

@@ -3,7 +3,7 @@
 //! Manual start/stop only: never auto-terminates on silence pauses (90s+ supported).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
@@ -72,6 +72,62 @@ impl AudioMeter {
             }
         }
         out
+    }
+}
+
+/// Lock-free, allocation-free SPSC ring buffer between the real-time cpal callback
+/// and the capture drain thread.
+struct SampleRing {
+    buf: Box<[AtomicU32]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl SampleRing {
+    fn with_min_capacity(min_cap: usize) -> Self {
+        let cap = min_cap.max(64).next_power_of_two();
+        let buf: Box<[AtomicU32]> = (0..cap).map(|_| AtomicU32::new(0.0f32.to_bits())).collect();
+        Self {
+            buf,
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn push(&self, sample: f32) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= self.buf.len() {
+            return false;
+        }
+        self.buf[head & self.mask].store(sample.to_bits(), Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    fn drain_into(&self, dst: &mut Vec<f32>, max_samples: usize) -> Option<f32> {
+        let head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        let avail = head.wrapping_sub(tail);
+        if avail == 0 {
+            return None;
+        }
+        let mut sum_sq = 0.0f32;
+        let mut count = 0usize;
+        for _ in 0..avail {
+            let sample = f32::from_bits(self.buf[tail & self.mask].load(Ordering::Relaxed));
+            tail = tail.wrapping_add(1);
+            if dst.len() < max_samples {
+                dst.push(sample);
+            }
+            sum_sq += sample * sample;
+            count += 1;
+        }
+        self.tail.store(tail, Ordering::Release);
+        (count > 0).then(|| (sum_sq / count as f32).sqrt())
     }
 }
 
@@ -169,8 +225,10 @@ fn capture_thread(
 
     let src_rate = config.sample_rate();
     let channels = usize::from(config.channels()).max(1);
-    let pcm_buf: Arc<Mutex<Vec<f32>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(src_rate as usize * 10)));
+    let max_src_samples =
+        ((MAX_SAMPLES as f64) * (f64::from(src_rate) / f64::from(TARGET_SAMPLE_RATE))) as usize;
+    let ring = Arc::new(SampleRing::with_min_capacity(src_rate as usize * 2));
+    let mut captured_mono: Vec<f32> = Vec::with_capacity(src_rate as usize * 10);
     let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let err_cb = {
@@ -187,36 +245,31 @@ fn capture_thread(
 
     let stream_res = match config.sample_format() {
         SampleFormat::F32 => {
-            let buf = Arc::clone(&pcm_buf);
-            let m = meter.clone();
+            let r = Arc::clone(&ring);
             device.build_input_stream(
                 config.config(),
-                move |data: &[f32], _| push_interleaved_f32(data, channels, src_rate, &buf, &m),
+                move |data: &[f32], _| push_frames_to_ring(data, channels, &r, |s| s),
                 err_cb,
                 None,
             )
         }
         SampleFormat::I16 => {
-            let buf = Arc::clone(&pcm_buf);
-            let m = meter.clone();
+            let r = Arc::clone(&ring);
             device.build_input_stream(
                 config.config(),
                 move |data: &[i16], _| {
-                    let converted: Vec<f32> = data.iter().map(|s| s.to_sample::<f32>()).collect();
-                    push_interleaved_f32(&converted, channels, src_rate, &buf, &m);
+                    push_frames_to_ring(data, channels, &r, |s| s.to_sample::<f32>());
                 },
                 err_cb,
                 None,
             )
         }
         SampleFormat::U16 => {
-            let buf = Arc::clone(&pcm_buf);
-            let m = meter.clone();
+            let r = Arc::clone(&ring);
             device.build_input_stream(
                 config.config(),
                 move |data: &[u16], _| {
-                    let converted: Vec<f32> = data.iter().map(|s| s.to_sample::<f32>()).collect();
-                    push_interleaved_f32(&converted, channels, src_rate, &buf, &m);
+                    push_frames_to_ring(data, channels, &r, |s| s.to_sample::<f32>());
                 },
                 err_cb,
                 None,
@@ -247,17 +300,14 @@ fn capture_thread(
     let _ = ready_tx.send(Ok(()));
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if let Some(rms) = ring.drain_into(&mut captured_mono, max_src_samples) {
+            meter.push_level(rms);
+        }
         thread::sleep(std::time::Duration::from_millis(25));
     }
 
     drop(stream);
-
-    let captured_mono = {
-        let mut guard = pcm_buf
-            .lock()
-            .map_err(|_| "Audio buffer lock poisoned".to_string())?;
-        std::mem::take(&mut *guard)
-    };
+    let _ = ring.drain_into(&mut captured_mono, max_src_samples);
 
     if captured_mono.is_empty() {
         if let Ok(guard) = error_slot.lock() {
@@ -273,6 +323,13 @@ fn capture_thread(
     let resampled = resample_linear(&captured_mono, src_rate, TARGET_SAMPLE_RATE);
     let capped_len = resampled.len().min(MAX_SAMPLES);
     let trimmed = trim_silence(&resampled[..capped_len], TARGET_SAMPLE_RATE);
+    if !has_speech(trimmed, TARGET_SAMPLE_RATE) {
+        return Ok(RecordingResult {
+            wav_bytes: Vec::new(),
+            duration_ms: 0,
+            sample_count: 0,
+        });
+    }
     let duration_ms = ((trimmed.len() as u64) * 1000) / u64::from(TARGET_SAMPLE_RATE);
     let wav_bytes = encode_wav_i16(trimmed, TARGET_SAMPLE_RATE);
 
@@ -283,43 +340,23 @@ fn capture_thread(
     })
 }
 
-fn push_interleaved_f32(
-    data: &[f32],
+fn push_frames_to_ring<T: Copy>(
+    data: &[T],
     channels: usize,
-    src_rate: u32,
-    buf: &Arc<Mutex<Vec<f32>>>,
-    meter: &AudioMeter,
+    ring: &SampleRing,
+    to_f32: impl Fn(T) -> f32,
 ) {
-    if data.is_empty() {
+    if data.is_empty() || channels == 0 {
         return;
     }
-    let frames = data.len() / channels;
-    if frames == 0 {
-        return;
-    }
-
-    let mut sum_sq = 0.0f32;
-    let max_src_samples =
-        ((MAX_SAMPLES as f64) * (f64::from(src_rate) / f64::from(TARGET_SAMPLE_RATE))) as usize;
-
-    if let Ok(mut guard) = buf.lock() {
-        if guard.len() < max_src_samples {
-            let remaining = max_src_samples - guard.len();
-            let take_frames = frames.min(remaining);
-            for f in 0..take_frames {
-                let base = f * channels;
-                let mut mono = 0.0f32;
-                for c in 0..channels {
-                    mono += data[base + c];
-                }
-                mono /= channels as f32;
-                sum_sq += mono * mono;
-                guard.push(mono);
-            }
-            if take_frames > 0 {
-                let rms = (sum_sq / take_frames as f32).sqrt();
-                meter.push_level(rms);
-            }
+    let inv = 1.0 / channels as f32;
+    for frame in data.chunks_exact(channels) {
+        let mut mono = 0.0f32;
+        for &sample in frame {
+            mono += to_f32(sample);
+        }
+        if !ring.push(mono * inv) {
+            break;
         }
     }
 }
@@ -343,6 +380,32 @@ pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> 
         out.push(a + (b - a) * frac);
     }
     out
+}
+
+/// Rejects pure silence, fan hum, and isolated key/mouse clicks before calling any STT API.
+pub fn has_speech(samples: &[f32], sample_rate: u32) -> bool {
+    let min_samples = (sample_rate as usize) / 4; // 250 ms
+    if samples.len() < min_samples {
+        return false;
+    }
+    let frame_len = ((sample_rate as usize) / 50).max(1); // 20 ms window
+    let mut peak = 0.0f32;
+    let mut active_frames = 0usize;
+    for chunk in samples.chunks(frame_len) {
+        let mut sum_sq = 0.0f32;
+        for &s in chunk {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += s * s;
+        }
+        let rms = (sum_sq / chunk.len() as f32).sqrt();
+        if rms >= 0.010 {
+            active_frames += 1;
+        }
+    }
+    peak >= 0.025 && active_frames >= 3
 }
 
 /// Trims leading and trailing dead silence while preserving 120 ms pads so no syllables clip.
@@ -414,5 +477,43 @@ mod tests {
         let trimmed = trim_silence(&buf, 16_000);
         // 120 ms pad on each side = 1920 samples each + 1000 speech = 4840 samples
         assert_eq!(trimmed.len(), 1920 + 1000 + 1920);
+    }
+
+    #[test]
+    fn speech_gate_rejects_silence_and_single_clicks_but_accepts_voice() {
+        assert!(!has_speech(&vec![0.0f32; 16_000], 16_000));
+        assert!(!has_speech(&vec![0.004f32; 16_000], 16_000));
+        let mut click = vec![0.0f32; 16_000];
+        click[2_000] = 0.5;
+        click[2_001] = -0.4;
+        assert!(!has_speech(&click, 16_000));
+        let mut voice = vec![0.0f32; 4_000];
+        voice.extend(vec![0.08f32; 2_400]);
+        voice.extend(vec![0.0f32; 4_000]);
+        assert!(has_speech(&voice, 16_000));
+    }
+
+    #[test]
+    fn spsc_ring_preserves_order_wraparound_and_bounds() {
+        let ring = SampleRing::with_min_capacity(64);
+        for i in 0..50 {
+            assert!(ring.push(i as f32));
+        }
+        let mut out = Vec::new();
+        assert!(ring.drain_into(&mut out, 100).is_some());
+        assert_eq!(out.len(), 50);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[49], 49.0);
+
+        out.clear();
+        for i in 0..64 {
+            assert!(ring.push(i as f32));
+        }
+        assert!(!ring.push(999.0));
+        assert!(ring.drain_into(&mut out, 32).is_some());
+        assert_eq!(out.len(), 32);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[31], 31.0);
+        assert!(ring.drain_into(&mut out, 100).is_none());
     }
 }

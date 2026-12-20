@@ -10,6 +10,7 @@ import {
   ClockIcon,
   FileTextIcon,
   GridIcon,
+  KeyboardIcon,
   ScissorsIcon,
   SettingsIcon,
   ShuffleIcon,
@@ -25,10 +26,17 @@ import wordmark4x from "./assets/decibeat-wordmark-ui.png";
 import slogan from "./assets/slogan.png";
 import petFaces from "./assets/pets.png";
 import decibeatLogo from "./assets/decibeat-logo.png";
-import { EMPTY_WORKSPACE, formatError } from "./lib/format";
+import {
+  EMPTY_CAPABILITIES,
+  EMPTY_PROFILE,
+  EMPTY_WORKSPACE,
+  formatError,
+  LANGUAGE_OPTIONS,
+} from "./lib/format";
 import { ArchiveView } from "./views/ArchiveView";
 import { DictionaryView } from "./views/DictionaryView";
 import { EngineView } from "./views/EngineView";
+import { ShortcutsView } from "./views/ShortcutsView";
 import { SnippetsView } from "./views/SnippetsView";
 import { StudioView } from "./views/StudioView";
 import { StylesView } from "./views/StylesView";
@@ -37,9 +45,12 @@ import type {
   AppSettings,
   AppStyleProfile,
   BootstrapPayload,
+  Capabilities,
   ConnectionTestResult,
   DictationStatus,
   HistoryEntry,
+  PendingControlPlan,
+  PersonalProfile,
   VaultStatus,
   ViewId,
   WorkspaceSnapshot,
@@ -51,6 +62,7 @@ const PRIMARY_NAV: { id: ViewId; label: string; icon: typeof GridIcon }[] = [
   { id: "dictionary", label: "Lexicon", icon: BookOpenIcon },
   { id: "snippets", label: "Macros", icon: ScissorsIcon },
   { id: "styles", label: "Tones", icon: WandIcon },
+  { id: "shortcuts", label: "Shortcuts", icon: KeyboardIcon },
 ];
 
 const PLANNED_NAV: {
@@ -69,6 +81,7 @@ const VALID_VIEWS = new Set<ViewId>([
   "dictionary",
   "snippets",
   "styles",
+  "shortcuts",
   "insights",
   "scratchpad",
   "transforms",
@@ -79,8 +92,12 @@ export default function App() {
   const [view, setView] = useState<ViewId>(() => (window as Window & {__decibeatView?: ViewId}).__decibeatView ?? "studio");
   const [pinned, setPinned] = useState<boolean | null>(null);
   const workspaceRef = useRef<HTMLElement>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const lastCaptureIdRef = useRef<number | null>(null);
+  const lastSettingsRef = useRef<AppSettings | null>(null);
   const toggleSidebar = useCallback(() => {
-    const pane = workspaceRef.current!;
+    const pane = workspaceRef.current;
+    if (!pane) return;
     const width = pane.getBoundingClientRect().width;
     flushSync(() => setPinned(open => !open));
     pane.getAnimations().forEach(a => a.cancel());
@@ -101,6 +118,8 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot>(EMPTY_WORKSPACE);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [vault, setVault] = useState<VaultStatus | null>(null);
+  const [capabilities, setCapabilities] = useState<Capabilities>(EMPTY_CAPABILITIES);
+  const [pendingControl, setPendingControl] = useState<PendingControlPlan | null>(null);
   const [autostart, setAutostart] = useState(false);
 
   const [geminiKeyDraft, setGeminiKeyDraft] = useState("");
@@ -124,12 +143,32 @@ export default function App() {
   const [expandedRawId, setExpandedRawId] = useState<number | null>(null);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
+  const flashNotice = useCallback((msg: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    setUiNotice(msg);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setUiNotice((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  }, []);
+
+  useEffect(() => () => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+  }, []);
+
   const applyBootstrap = useCallback((payload: BootstrapPayload) => {
+    lastCaptureIdRef.current = payload.workspace.history[0]?.id ?? null;
+    lastSettingsRef.current = payload.settings;
     setData(payload);
     setStatus(payload.status);
     setWorkspace(payload.workspace);
     setSettings(payload.settings);
     setVault(payload.vault);
+    setCapabilities(payload.capabilities ?? EMPTY_CAPABILITIES);
     setAutostart(payload.autostartEnabled);
   }, []);
 
@@ -158,8 +197,13 @@ export default function App() {
       "decibeat://workspace",
       (event) => {
         if (!active) return;
+        const newest = event.payload.history[0];
+        const isNewCapture = newest !== undefined && newest.id !== lastCaptureIdRef.current;
+        if (newest !== undefined) {
+          lastCaptureIdRef.current = newest.id;
+        }
         setWorkspace(event.payload);
-        if (event.payload.history[0]?.pasted) flashNotice("Yes! Pasted.");
+        if (isNewCapture && newest.pasted) flashNotice("Yes! Pasted.");
       },
     );
     const unlistenNavigate = listen<string>("decibeat://navigate", (event) => {
@@ -167,14 +211,46 @@ export default function App() {
         setView(event.payload as ViewId);
       }
     });
+    const unlistenSettings = listen<AppSettings>("decibeat://settings", (event) => {
+      if (!active) return;
+      const prev = lastSettingsRef.current;
+      lastSettingsRef.current = event.payload;
+      setSettings(event.payload);
+      if (prev && prev.activeMode !== event.payload.activeMode) {
+        const modeLabel =
+          event.payload.activeMode === "computer_use"
+            ? "Control"
+            : event.payload.activeMode === "action"
+              ? "Action"
+              : "Dictate";
+        flashNotice(`Mode: ${modeLabel}`);
+      } else if (!prev || prev.languageMode !== event.payload.languageMode) {
+        const label =
+          LANGUAGE_OPTIONS.find((opt) => opt.id === event.payload.languageMode)?.label ??
+          event.payload.languageMode;
+        flashNotice(`Language: ${label}`);
+      }
+    });
+    const unlistenCapabilities = listen<Capabilities>("decibeat://capabilities", (event) => {
+      if (active) setCapabilities(event.payload);
+    });
+    const unlistenPendingControl = listen<PendingControlPlan | null>(
+      "decibeat://control-pending",
+      (event) => {
+        if (active) setPendingControl(event.payload);
+      },
+    );
 
     return () => {
       active = false;
       void unlistenStatus.then((fn) => fn());
       void unlistenWorkspace.then((fn) => fn());
       void unlistenNavigate.then((fn) => fn());
+      void unlistenSettings.then((fn) => fn());
+      void unlistenCapabilities.then((fn) => fn());
+      void unlistenPendingControl.then((fn) => fn());
     };
-  }, [applyBootstrap]);
+  }, [applyBootstrap, flashNotice]);
 
   useEffect(() => {
     if (status?.phase !== "recording") {
@@ -190,11 +266,6 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [status?.phase, status?.recordingElapsedMs]);
 
-  const flashNotice = useCallback((msg: string) => {
-    setUiNotice(msg);
-    window.setTimeout(() => setUiNotice((curr) => (curr === msg ? null : curr)), 2600);
-  }, []);
-
   const persistSettings = useCallback(
     async (patch: Partial<AppSettings>, notice?: string) => {
       if (!settings) return;
@@ -205,6 +276,7 @@ export default function App() {
       setBusy("settings");
       try {
         const saved = await invoke<AppSettings>("save_settings", { settings: next });
+        lastSettingsRef.current = saved;
         setSettings(saved);
         if (notice) flashNotice(notice);
       } catch (err) {
@@ -406,6 +478,23 @@ export default function App() {
     }
   }, []);
 
+  const handleSaveProfile = useCallback(
+    async (profile: PersonalProfile) => {
+      setUiError(null);
+      setBusy("profile");
+      try {
+        const snap = await invoke<WorkspaceSnapshot>("save_profile", { profile });
+        setWorkspace(snap);
+        flashNotice(profile.shareWithAi ? "Personal context saved (enabled)." : "Personal context saved.");
+      } catch (err) {
+        setUiError(formatError(err));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [flashNotice],
+  );
+
   const handleToggleAutostart = useCallback(async () => {
     setUiError(null);
     setBusy("autostart");
@@ -441,7 +530,7 @@ export default function App() {
         onToggleSidebar={toggleSidebar}
         onError={(msg) => setUiError(msg)}
       />
-      <div className="shell-scroll">
+      <div className={view === "studio" ? "shell-scroll shell-scroll--desk" : "shell-scroll"}>
       <div
         className={pinned ? "app-shell app-shell--open" : "app-shell"}
       >
@@ -591,6 +680,7 @@ export default function App() {
           <StudioView
             phase={phase}
             anyReady={anyReady}
+            capabilities={capabilities}
             recordSeconds={recordSeconds}
             status={status}
             settings={settings}
@@ -686,6 +776,16 @@ export default function App() {
           />
         )}
 
+        {view === "shortcuts" && settings && (
+          <ShortcutsView
+            settings={settings}
+            capabilities={capabilities}
+            availableHotkeys={data?.availableHotkeys ?? []}
+            busy={busy === "settings"}
+            onPersistSettings={(patch, notice) => void persistSettings(patch, notice)}
+          />
+        )}
+
         {(view === "insights" || view === "scratchpad" || view === "transforms") && (
           <UpcomingView view={view} onBack={setView} />
         )}
@@ -695,6 +795,7 @@ export default function App() {
             data={data}
             onVaultChange={setVault}
             settings={settings}
+            profile={workspace.profile ?? EMPTY_PROFILE}
             vault={vault}
             autostart={autostart}
             groqKeyDraft={groqKeyDraft}
@@ -705,6 +806,7 @@ export default function App() {
             onGroqKeyChange={setGroqKeyDraft}
             onGeminiKeyChange={setGeminiKeyDraft}
             onPersistSettings={(patch, notice) => void persistSettings(patch, notice)}
+            onSaveProfile={(profile) => void handleSaveProfile(profile)}
             onSaveKeys={(provider, raw) => void handleSaveKeys(provider, raw)}
             onClearKeys={(provider) => void handleClearKeys(provider)}
             onTest={(provider) => void handleTest(provider)}
@@ -736,6 +838,45 @@ export default function App() {
       </div>
       </div>
       <Tooltip key={view} />
+      {pendingControl && (
+        <div className="confirm-backdrop" role="presentation">
+          <div
+            className="confirm-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="control-confirm-title"
+          >
+            <h2 id="control-confirm-title">Confirm desktop action</h2>
+            <p className="confirm-sub">
+              {pendingControl.executedCount > 0
+                ? `${pendingControl.executedCount} safe step${pendingControl.executedCount === 1 ? "" : "s"} already ran. Review the next action before continuing:`
+                : "Decibeat paused before running a sensitive system action:"}
+            </p>
+            <ul className="confirm-list">
+              {pendingControl.stepLabels.map((label, idx) => (
+                <li key={`${label}-${idx}`}>{label}</li>
+              ))}
+            </ul>
+            <div className="actions-inline">
+              <button
+                type="button"
+                className="btn"
+                autoFocus
+                onClick={() => void invoke("cancel_control_plan")}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn--danger"
+                onClick={() => void invoke("confirm_control_plan")}
+              >
+                Run action
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

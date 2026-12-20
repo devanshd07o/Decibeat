@@ -24,7 +24,7 @@ export function SnippetsView({
         <div>
           <h1 className="view-title">Macros</h1>
           <p className="view-sub">
-            Say a short phrase to type a longer message.
+            Say a phrase or local <code>/command</code> to expand offline with zero AI calls.
           </p>
         </div>
       </div>
@@ -38,7 +38,7 @@ export function SnippetsView({
               className="input"
               value={trigger}
               onChange={(e) => onTriggerChange(e.target.value)}
-              placeholder="e.g. mera email"
+              placeholder="e.g. my email or /linkedin"
             />
           </label>
           <label className="field">
@@ -48,10 +48,13 @@ export function SnippetsView({
               className="input"
               value={expansion}
               onChange={(e) => onExpansionChange(e.target.value)}
-              placeholder="e.g. name@company.com"
+              placeholder="e.g. https://linkedin.com/in/your-name"
             />
           </label>
         </div>
+        <p className="helper-note">
+          Triggers starting with <code>/</code> expand locally without an API call. Unknown commands leave a clean <code>[COMMAND]</code> placeholder.
+        </p>
         <div className="actions-inline">
           <button
             type="button"
@@ -68,7 +71,7 @@ export function SnippetsView({
       <div className="timeline">
         {snippets.length === 0 ? (
           <p className="empty-state">
-            Try “mera email” for your email address.
+            Try “my email” or “/linkedin” for instant offline expansion.
           </p>
         ) : (
           snippets.map((snip) => (

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::settings::LanguageMode;
+use crate::storage::{self, PersonalProfile, SnippetRule};
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
@@ -112,8 +113,9 @@ fn build_refinement_rules(
     };
 
     format!(
-        "Language rule: {}
-Strict refinement rules (preserve exact intent — minor cleanup only):
+        "Target output language rule (MANDATORY — applies even when input is spoken in a different language or mixed languages): {}
+Strict refinement rules (preserve exact intent — translate cleanly into the target language above when needed):
+- Translating into the target language above preserves meaning; NEVER leave speech in a non-target language when the target language rule requires conversion.
 - NEVER change the speaker's core meaning, facts, tone, or opinions.
 - NEVER answer questions spoken by the user and NEVER invent new details.
 - Remove mic-check repetitions and accidental stutters (e.g., \"Hello, hello, hello\", \"um\", \"uh\", \"ah\").
@@ -160,6 +162,83 @@ Clean up the raw speech transcript below according to these rules:
 Respond ONLY with the final polished text. No preamble, no quotes, no explanation.",
         build_refinement_rules(language_mode, dictionary, style_instruction)
     )
+}
+
+fn build_action_prompt(
+    language_mode: &LanguageMode,
+    preferred_coding_lang: &str,
+    profile_ctx: Option<&str>,
+    style_instruction: Option<&str>,
+    dictionary: &[String],
+) -> String {
+    let coding_clause = if preferred_coding_lang.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nDefault programming language (use this whenever the user asks for code without specifying another language): {}.",
+            preferred_coding_lang.trim()
+        )
+    };
+    let dict_clause = if dictionary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nPreferred spelling for terms/names: {}.",
+            dictionary.join(", ")
+        )
+    };
+    let style_clause = match style_instruction {
+        Some(s) if !s.trim().is_empty() => format!("\nActive app tone/style: {s}"),
+        _ => String::new(),
+    };
+    let profile_clause = match profile_ctx {
+        Some(ctx) if !ctx.trim().is_empty() => format!(
+            "\nVerified user profile context (fill matching slots accurately; ignore unrelated fields):\n{ctx}"
+        ),
+        _ => String::new(),
+    };
+
+    format!(
+        "You are Decibeat's AI Action & Generation engine.
+The user will give a short spoken instruction (possibly with filler words or mixed languages) for ANY task — code, email draft, reply, summary, checklist, message rewrite, documentation, template, refactor, or custom text.
+Output rules (MANDATORY):
+- Output ONLY the finished, paste-ready result. Zero preamble, zero conversational intro/outro, zero \"Sure!\" or extra explanations unless explicitly asked.
+- PLAIN TEXT FIRST: do NOT use markdown stars (**bold**, *italic*, * bullets), hash headings (#, ##, ###), or ``` code fences unless the user explicitly asks for Markdown.
+- Keep everything minimal, natural, and matched strictly to what the user asked — do NOT add unrequested sections, extra edits, slash commands (/foo), or filler hash comments.
+- For casual messages (e.g. WhatsApp/chat), write a short, natural, human message ready to send immediately.
+- For source code, write clean minimal working code with a tiny example only when asked — avoid unnecessary # comments or verbose narration.
+- For natural-language prose, obey this target output language rule even if the instruction was spoken in another language: {}
+- If input is pure silence, background noise, or meaningless non-speech artifacts, return empty text.
+- NEVER fabricate or guess missing personal details (name, email, phone, company, URLs, dates, handles). Emit clear editable placeholders such as [Your Name], [LinkedIn URL], [Company], [Date] whenever a required detail is absent from the instruction and profile context.{}{}{}{}",
+        language_mode.as_instruction(),
+        coding_clause,
+        dict_clause,
+        style_clause,
+        profile_clause
+    )
+}
+
+/// Drops unmistakable subtitle/media hallucinations emitted by Whisper on silent or noisy audio.
+pub(crate) fn is_silence_hallucination(text: &str) -> bool {
+    let clean = text
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return true;
+    }
+    const ARTIFACTS: &[&str] = &[
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "like and subscribe",
+        "subtitles by",
+        "transcribed by",
+        "amara.org",
+        "www.mooji.org",
+        "mbc news",
+    ];
+    ARTIFACTS.iter().any(|a| clean.contains(a))
 }
 
 /// Deterministic safety net removing redundant spoken Hindi/English ordinal prefixes
@@ -245,22 +324,48 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+fn extract_fenced_block(trimmed: &str) -> &str {
+    let after_open = if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest
+    } else {
+        return trimmed;
+    };
+    let after_open = after_open.trim_start_matches(['\r', '\n']);
+    match after_open.find("```") {
+        Some(end) => after_open[..end].trim(),
+        None => after_open.trim(),
+    }
+}
+
 fn parse_refinement_json(raw_output: &str) -> (String, String) {
     let trimmed = raw_output.trim();
-    let candidate = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .map(|s| s.trim_end_matches("```").trim())
-        .unwrap_or(trimmed);
+    let candidate = extract_fenced_block(trimmed);
 
-    if let Ok(parsed) = serde_json::from_str::<RefinementPayload>(candidate) {
+    let try_parse = |slice: &str| -> Option<(String, String)> {
+        let parsed = serde_json::from_str::<RefinementPayload>(slice).ok()?;
+        if parsed.raw.is_none() && parsed.refined.is_none() {
+            return None;
+        }
         let refined = parsed.refined.unwrap_or_default().trim().to_string();
         let raw = parsed
             .raw
             .unwrap_or_else(|| refined.clone())
             .trim()
             .to_string();
-        return (raw, refined);
+        Some((raw, refined))
+    };
+
+    if let Some(pair) = try_parse(candidate) {
+        return pair;
+    }
+    if let (Some(start), Some(end)) = (candidate.find('{'), candidate.rfind('}')) {
+        if start < end {
+            if let Some(pair) = try_parse(&candidate[start..=end]) {
+                return pair;
+            }
+        }
     }
     let plain = candidate.to_string();
     (plain.clone(), plain)
@@ -341,27 +446,25 @@ async fn groq_transcribe_audio(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn groq_refine_text(
+pub(crate) async fn groq_chat_completion(
     client: &reqwest::Client,
-    raw_text: &str,
     groq_keys: &[String],
     primary_model: &str,
     fallback_model: &str,
-    language_mode: &LanguageMode,
-    dictionary: &[String],
-    style_instruction: Option<&str>,
+    system_prompt: &str,
+    user_text: &str,
+    temperature: f32,
 ) -> Result<(String, String), String> {
-    let system_prompt = build_groq_refine_prompt(language_mode, dictionary, style_instruction);
     let models = build_order(primary_model, fallback_model);
-    let mut last_err = String::from("No Groq refinement attempt made.");
+    let mut last_err = String::from("No Groq chat attempt made.");
 
     for model in &models {
         let body = json!({
             "model": model,
-            "temperature": 0.05,
+            "temperature": temperature,
             "messages": [
                 { "role": "system", "content": system_prompt },
-                { "role": "user", "content": raw_text }
+                { "role": "user", "content": user_text }
             ]
         });
 
@@ -406,6 +509,88 @@ async fn groq_refine_text(
         }
     }
     Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn gemini_generate_text(
+    client: &reqwest::Client,
+    gemini_keys: &[String],
+    primary_model: &str,
+    fallback_model: &str,
+    system_prompt: &str,
+    user_text: &str,
+    temperature: f32,
+) -> Result<(String, String), String> {
+    let models = build_order(primary_model, fallback_model);
+    let mut last_err = String::from("No Gemini generation attempt made.");
+
+    for model in &models {
+        let body = json!({
+            "system_instruction": { "parts": [{ "text": system_prompt }] },
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": user_text }]
+            }],
+            "generationConfig": { "temperature": temperature }
+        });
+        let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
+        for api_key in gemini_keys {
+            let resp = match client
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = network_error("Gemini", &err);
+                    continue;
+                }
+            };
+            if resp.status().is_success() {
+                let parsed: GeminiResponse = resp.json().await.map_err(|_| {
+                    "Couldn't read the reply from Gemini. Please try again.".to_string()
+                })?;
+                let text = extract_gemini_text(parsed);
+                if !text.is_empty() {
+                    return Ok((text, model.clone()));
+                }
+                last_err = "Gemini didn't return any text. Try again.".to_string();
+                continue;
+            }
+            let code = resp.status().as_u16();
+            last_err = provider_error("Gemini", code);
+            if code == 400 {
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn groq_refine_text(
+    client: &reqwest::Client,
+    raw_text: &str,
+    groq_keys: &[String],
+    primary_model: &str,
+    fallback_model: &str,
+    language_mode: &LanguageMode,
+    dictionary: &[String],
+    style_instruction: Option<&str>,
+) -> Result<(String, String), String> {
+    let system_prompt = build_groq_refine_prompt(language_mode, dictionary, style_instruction);
+    groq_chat_completion(
+        client,
+        groq_keys,
+        primary_model,
+        fallback_model,
+        &system_prompt,
+        raw_text,
+        0.05,
+    )
+    .await
 }
 
 async fn gemini_raw_transcribe(
@@ -548,6 +733,235 @@ fn extract_gemini_text(parsed: GeminiResponse) -> String {
         .to_string()
 }
 
+fn raw_fallback_result(raw: String, stt_model: &str, started: Instant) -> TranscriptionResult {
+    TranscriptionResult {
+        refined_text: raw.clone(),
+        raw_text: raw,
+        model_used: format!("{stt_model} (raw fallback)"),
+        latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transcribe_raw_audio(
+    client: &reqwest::Client,
+    wav_bytes: &[u8],
+    gemini_keys: &[String],
+    groq_keys: &[String],
+    has_groq_stt: bool,
+    gemini_primary: &str,
+    gemini_fallback: &str,
+    groq_stt_model: &str,
+    writer: Option<&crate::models::Writer>,
+) -> Result<(String, String), String> {
+    if let Some(w) = writer.filter(|w| w.use_provider_audio) {
+        match w.transcribe(client, wav_bytes).await {
+            Ok(raw) => Ok((raw, w.provider.name().to_string())),
+            Err(err) => {
+                eprintln!(
+                    "[decibeat] Writer STT failed ({}): {err}",
+                    w.provider.name()
+                );
+                if has_groq_stt {
+                    groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model)
+                        .await
+                        .map(|raw| (raw, groq_stt_model.to_string()))
+                } else if !gemini_keys.is_empty() {
+                    gemini_raw_transcribe(
+                        client,
+                        wav_bytes,
+                        gemini_keys,
+                        gemini_primary,
+                        gemini_fallback,
+                    )
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    } else if has_groq_stt {
+        match groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model).await {
+            Ok(raw) => Ok((raw, groq_stt_model.to_string())),
+            Err(err) if !gemini_keys.is_empty() => {
+                eprintln!("[decibeat] Groq STT failed, falling back to Gemini: {err}");
+                gemini_raw_transcribe(
+                    client,
+                    wav_bytes,
+                    gemini_keys,
+                    gemini_primary,
+                    gemini_fallback,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        gemini_raw_transcribe(
+            client,
+            wav_bytes,
+            gemini_keys,
+            gemini_primary,
+            gemini_fallback,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ai_action(
+    client: &reqwest::Client,
+    wav_bytes: &[u8],
+    gemini_keys: &[String],
+    groq_keys: &[String],
+    groq_enabled: bool,
+    gemini_primary: &str,
+    gemini_fallback: &str,
+    groq_primary: &str,
+    groq_fallback: &str,
+    groq_stt_model: &str,
+    writer: Option<&crate::models::Writer>,
+    language_mode: &LanguageMode,
+    preferred_coding_lang: &str,
+    dictionary: &[String],
+    style_instruction: Option<&str>,
+    profile: &PersonalProfile,
+    snippets: &[SnippetRule],
+) -> Result<TranscriptionResult, String> {
+    if wav_bytes.len() <= 44 {
+        return Err("Recording is empty — please speak before stopping.".to_string());
+    }
+    let use_groq = groq_enabled && !groq_keys.is_empty();
+    let has_groq_stt = use_groq && !groq_stt_model.trim().is_empty();
+    if !has_groq_stt && gemini_keys.is_empty() && !writer.is_some_and(|w| w.use_provider_audio) {
+        return Err("Connect Gemini or choose a Groq speech model in Preferences.".to_string());
+    }
+    if let Some(w) = writer {
+        w.validate()?;
+    }
+
+    let started = Instant::now();
+    let (raw, speech) = transcribe_raw_audio(
+        client,
+        wav_bytes,
+        gemini_keys,
+        groq_keys,
+        has_groq_stt,
+        gemini_primary,
+        gemini_fallback,
+        groq_stt_model,
+        writer,
+    )
+    .await?;
+
+    if raw.trim().is_empty() || is_silence_hallucination(&raw) {
+        return Ok(TranscriptionResult {
+            raw_text: String::new(),
+            refined_text: String::new(),
+            model_used: speech,
+            latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        });
+    }
+
+    // Zero-AI deterministic local slash command short-circuit.
+    if let Some(local) = storage::try_exact_local_slash(&raw, snippets) {
+        return Ok(TranscriptionResult {
+            raw_text: raw,
+            refined_text: local,
+            model_used: "local-command".to_string(),
+            latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        });
+    }
+
+    let profile_ctx = profile.minimal_context_for(&raw);
+    let system_prompt = build_action_prompt(
+        language_mode,
+        preferred_coding_lang,
+        profile_ctx.as_deref(),
+        style_instruction,
+        dictionary,
+    );
+
+    let mut last_err = String::from("Connect an AI model in Preferences to use Action mode.");
+    if let Some(w) = writer {
+        match w.write(client, &system_prompt, &raw).await {
+            Ok(out) if !out.trim().is_empty() => {
+                let resolved = storage::resolve_known_slash_commands(out.trim(), snippets);
+                return Ok(TranscriptionResult {
+                    raw_text: raw,
+                    refined_text: resolved,
+                    model_used: format!("{speech} -> {} ({})", w.model, w.provider.name()),
+                    latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                });
+            }
+            Ok(_) => last_err = format!("{} didn't return any text.", w.provider.name()),
+            Err(err) => {
+                eprintln!(
+                    "[decibeat] Writer action failed ({}): {err}",
+                    w.provider.name()
+                );
+                last_err = err;
+            }
+        }
+    }
+    if use_groq {
+        match groq_chat_completion(
+            client,
+            groq_keys,
+            groq_primary,
+            groq_fallback,
+            &system_prompt,
+            &raw,
+            0.2,
+        )
+        .await
+        {
+            Ok((out, model)) => {
+                let resolved = storage::resolve_known_slash_commands(&out, snippets);
+                return Ok(TranscriptionResult {
+                    raw_text: raw,
+                    refined_text: resolved,
+                    model_used: format!("{speech} -> {model}"),
+                    latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                });
+            }
+            Err(err) => {
+                eprintln!("[decibeat] Groq action failed: {err}");
+                last_err = err;
+            }
+        }
+    }
+    if !gemini_keys.is_empty() {
+        match gemini_generate_text(
+            client,
+            gemini_keys,
+            gemini_primary,
+            gemini_fallback,
+            &system_prompt,
+            &raw,
+            0.2,
+        )
+        .await
+        {
+            Ok((out, model)) => {
+                let resolved = storage::resolve_known_slash_commands(&out, snippets);
+                return Ok(TranscriptionResult {
+                    raw_text: raw,
+                    refined_text: resolved,
+                    model_used: format!("{speech} -> {model}"),
+                    latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                });
+            }
+            Err(err) => {
+                eprintln!("[decibeat] Gemini action failed: {err}");
+                last_err = err;
+            }
+        }
+    }
+    // Never paste the spoken instruction on Action generation failure; keep audio for retry.
+    Err(last_err)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn transcribe_and_refine(
     client: &reqwest::Client,
@@ -564,6 +978,7 @@ pub async fn transcribe_and_refine(
     language_mode: &LanguageMode,
     dictionary: &[String],
     style_instruction: Option<&str>,
+    raw_only: bool,
 ) -> Result<TranscriptionResult, String> {
     if wav_bytes.len() <= 44 {
         return Err("Recording is empty — please speak before stopping.".to_string());
@@ -578,18 +993,63 @@ pub async fn transcribe_and_refine(
 
     let started = Instant::now();
 
+    if raw_only {
+        let (raw, stt_model) = transcribe_raw_audio(
+            client,
+            wav_bytes,
+            gemini_keys,
+            groq_keys,
+            has_groq_stt,
+            gemini_primary,
+            gemini_fallback,
+            groq_stt_model,
+            writer,
+        )
+        .await?;
+        return Ok(TranscriptionResult {
+            refined_text: if is_silence_hallucination(&raw) {
+                String::new()
+            } else {
+                raw.clone()
+            },
+            raw_text: raw,
+            model_used: format!("{stt_model} (raw)"),
+            latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        });
+    }
+
     if let Some(writer) = writer {
         writer.validate()?;
-        let (raw, speech) = if writer.use_provider_audio {
-            (
-                writer.transcribe(client, wav_bytes).await?,
-                writer.provider.name().to_string(),
-            )
+        let stt_attempt = if writer.use_provider_audio {
+            match writer.transcribe(client, wav_bytes).await {
+                Ok(raw) => Ok((raw, writer.provider.name().to_string())),
+                Err(writer_err) => {
+                    eprintln!(
+                        "[decibeat] Writer audio STT failed ({}): {writer_err}",
+                        writer.provider.name()
+                    );
+                    if has_groq_stt {
+                        groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model)
+                            .await
+                            .map(|raw| (raw, groq_stt_model.to_string()))
+                    } else if !gemini_keys.is_empty() {
+                        gemini_raw_transcribe(
+                            client,
+                            wav_bytes,
+                            gemini_keys,
+                            gemini_primary,
+                            gemini_fallback,
+                        )
+                        .await
+                    } else {
+                        Err(writer_err)
+                    }
+                }
+            }
         } else if has_groq_stt {
-            (
-                groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model).await?,
-                groq_stt_model.to_string(),
-            )
+            groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model)
+                .await
+                .map(|raw| (raw, groq_stt_model.to_string()))
         } else {
             gemini_raw_transcribe(
                 client,
@@ -598,30 +1058,116 @@ pub async fn transcribe_and_refine(
                 gemini_primary,
                 gemini_fallback,
             )
-            .await?
+            .await
         };
-        let refined = if raw.is_empty() {
-            String::new()
-        } else {
-            let prompt = build_groq_refine_prompt(language_mode, dictionary, style_instruction);
-            writer.write(client, &prompt, &raw).await?
-        };
-        return Ok(TranscriptionResult {
-            raw_text: raw,
-            refined_text: strip_redundant_list_markers(&refined),
-            model_used: format!("{speech} + {} ({})", writer.model, writer.provider.name()),
-            latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-        });
+        let (raw, speech) = stt_attempt?;
+        if raw.is_empty() || is_silence_hallucination(&raw) {
+            return Ok(TranscriptionResult {
+                raw_text: String::new(),
+                refined_text: String::new(),
+                model_used: format!("{speech} + {} ({})", writer.model, writer.provider.name()),
+                latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            });
+        }
+        let prompt = build_groq_refine_prompt(language_mode, dictionary, style_instruction);
+        match writer.write(client, &prompt, &raw).await {
+            Ok(refined) => {
+                return Ok(TranscriptionResult {
+                    raw_text: raw,
+                    refined_text: strip_redundant_list_markers(&refined),
+                    model_used: format!("{speech} + {} ({})", writer.model, writer.provider.name()),
+                    latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                });
+            }
+            Err(writer_err) => {
+                eprintln!(
+                    "[decibeat] Writer refinement failed ({}/{}): {writer_err}",
+                    writer.provider.name(),
+                    writer.model
+                );
+                if use_groq {
+                    match groq_refine_text(
+                        client,
+                        &raw,
+                        groq_keys,
+                        groq_primary,
+                        groq_fallback,
+                        language_mode,
+                        dictionary,
+                        style_instruction,
+                    )
+                    .await
+                    {
+                        Ok((refined, refine_model)) => {
+                            return Ok(TranscriptionResult {
+                                raw_text: raw,
+                                refined_text: strip_redundant_list_markers(&refined),
+                                model_used: format!("{speech} + {refine_model}"),
+                                latency_ms: started
+                                    .elapsed()
+                                    .as_millis()
+                                    .try_into()
+                                    .unwrap_or(u64::MAX),
+                            });
+                        }
+                        Err(err) => {
+                            eprintln!("[decibeat] Groq fallback refinement failed: {err}");
+                        }
+                    }
+                }
+                if !gemini_keys.is_empty() {
+                    match gemini_combined(
+                        client,
+                        wav_bytes,
+                        gemini_keys,
+                        gemini_primary,
+                        gemini_fallback,
+                        language_mode,
+                        dictionary,
+                        style_instruction,
+                    )
+                    .await
+                    {
+                        Ok((fb_raw, fb_refined, fb_model)) => {
+                            return Ok(TranscriptionResult {
+                                raw_text: fb_raw,
+                                refined_text: strip_redundant_list_markers(&fb_refined),
+                                model_used: fb_model,
+                                latency_ms: started
+                                    .elapsed()
+                                    .as_millis()
+                                    .try_into()
+                                    .unwrap_or(u64::MAX),
+                            });
+                        }
+                        Err(err) => {
+                            eprintln!("[decibeat] Gemini combined fallback failed: {err}");
+                        }
+                    }
+                }
+                eprintln!(
+                    "[decibeat] All refinement attempts failed — falling back to raw transcript."
+                );
+                return Ok(raw_fallback_result(raw, &speech, started));
+            }
+        }
     }
 
-    // Preserve the actual Groq error when no Gemini backup is configured.
+    let mut captured_raw: Option<(String, String)> = None;
+
+    // Try Groq STT + Groq cleanup first; preserve raw text if cleanup fails.
     if has_groq_stt {
-        let direct = async {
-            let raw = groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model).await?;
-            let (refined, model_used) = if raw.is_empty() {
-                (String::new(), groq_stt_model.to_string())
-            } else {
-                let (text, model) = groq_refine_text(
+        match groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model).await {
+            Ok(raw) => {
+                if raw.is_empty() || is_silence_hallucination(&raw) {
+                    return Ok(TranscriptionResult {
+                        raw_text: String::new(),
+                        refined_text: String::new(),
+                        model_used: groq_stt_model.to_string(),
+                        latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                    });
+                }
+                match groq_refine_text(
                     client,
                     &raw,
                     groq_keys,
@@ -631,27 +1177,40 @@ pub async fn transcribe_and_refine(
                     dictionary,
                     style_instruction,
                 )
-                .await?;
-                (
-                    strip_redundant_list_markers(&text),
-                    format!("{groq_stt_model} + {model}"),
-                )
-            };
-            Ok(TranscriptionResult {
-                raw_text: raw,
-                refined_text: refined,
-                model_used,
-                latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-            })
-        }
-        .await;
-        if direct.is_ok() || gemini_keys.is_empty() {
-            return direct;
+                .await
+                {
+                    Ok((text, model)) => {
+                        return Ok(TranscriptionResult {
+                            raw_text: raw,
+                            refined_text: strip_redundant_list_markers(&text),
+                            model_used: format!("{groq_stt_model} + {model}"),
+                            latency_ms: started
+                                .elapsed()
+                                .as_millis()
+                                .try_into()
+                                .unwrap_or(u64::MAX),
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("[decibeat] Groq refinement failed: {err}");
+                        if gemini_keys.is_empty() {
+                            return Ok(raw_fallback_result(raw, groq_stt_model, started));
+                        }
+                        captured_raw = Some((raw, groq_stt_model.to_string()));
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[decibeat] Groq STT failed: {err}");
+                if gemini_keys.is_empty() {
+                    return Err(err);
+                }
+            }
         }
     }
 
     // Gemini transcription followed by Groq cleanup.
-    if use_groq && !gemini_keys.is_empty() {
+    if use_groq && !gemini_keys.is_empty() && captured_raw.is_none() {
         match gemini_raw_transcribe(
             client,
             wav_bytes,
@@ -662,7 +1221,7 @@ pub async fn transcribe_and_refine(
         .await
         {
             Ok((raw, stt_model)) => {
-                if raw.is_empty() {
+                if raw.is_empty() || is_silence_hallucination(&raw) {
                     return Ok(TranscriptionResult {
                         raw_text: String::new(),
                         refined_text: String::new(),
@@ -696,6 +1255,7 @@ pub async fn transcribe_and_refine(
                         eprintln!(
                             "[decibeat] Groq refinement failed, falling back to Gemini: {err}"
                         );
+                        captured_raw = Some((raw, stt_model));
                     }
                 }
             }
@@ -705,8 +1265,8 @@ pub async fn transcribe_and_refine(
         }
     }
 
-    // Fallback Path C: Single-call Gemini STT + Refinement
-    let (raw, refined, model) = gemini_combined(
+    // Fallback Path C: Single-call Gemini STT + Refinement; if it fails, paste any captured raw transcript.
+    match gemini_combined(
         client,
         wav_bytes,
         gemini_keys,
@@ -716,14 +1276,36 @@ pub async fn transcribe_and_refine(
         dictionary,
         style_instruction,
     )
-    .await?;
-
-    Ok(TranscriptionResult {
-        raw_text: raw,
-        refined_text: strip_redundant_list_markers(&refined),
-        model_used: model,
-        latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+    .await
+    {
+        Ok((raw, refined, model)) => {
+            if is_silence_hallucination(&refined) {
+                Ok(TranscriptionResult {
+                    raw_text: String::new(),
+                    refined_text: String::new(),
+                    model_used: model,
+                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                })
+            } else {
+                Ok(TranscriptionResult {
+                    raw_text: raw,
+                    refined_text: strip_redundant_list_markers(&refined),
+                    model_used: model,
+                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                })
+            }
+        }
+        Err(err) => {
+            if let Some((raw, stt_model)) = captured_raw {
+                eprintln!(
+                    "[decibeat] Gemini combined failed ({err}) — falling back to raw transcript."
+                );
+                Ok(raw_fallback_result(raw, &stt_model, started))
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 fn test_reply_ok(provider: &str, body: &serde_json::Value) -> bool {
@@ -843,6 +1425,16 @@ mod tests {
         let (r2, f2) = parse_refinement_json("```json\n{\"raw\":\"hi\",\"refined\":\"Hi.\"}\n```");
         assert_eq!(r2, "hi");
         assert_eq!(f2, "Hi.");
+
+        let (r3, f3) = parse_refinement_json(
+            "```json\n{\"raw\":\"a\",\"refined\":\"A.\"}\n```\nExtra note here.",
+        );
+        assert_eq!(r3, "a");
+        assert_eq!(f3, "A.");
+
+        let (r4, f4) = parse_refinement_json("Result: {\"raw\":\"b\",\"refined\":\"B.\"} done.");
+        assert_eq!(r4, "b");
+        assert_eq!(f4, "B.");
     }
 
     #[test]
@@ -860,5 +1452,60 @@ mod tests {
         let (r, f) = parse_refinement_json("Plain refined output.");
         assert_eq!(r, "Plain refined output.");
         assert_eq!(f, "Plain refined output.");
+    }
+
+    #[test]
+    fn raw_fallback_preserves_verbatim_transcript() {
+        let res = raw_fallback_result(
+            "hello bhai testing".to_string(),
+            "whisper-large-v3",
+            Instant::now(),
+        );
+        assert_eq!(res.raw_text, "hello bhai testing");
+        assert_eq!(res.refined_text, "hello bhai testing");
+        assert_eq!(res.model_used, "whisper-large-v3 (raw fallback)");
+    }
+
+    #[test]
+    fn refinement_rules_enforce_target_language_conversion() {
+        let rules = build_refinement_rules(&LanguageMode::English, &[], None);
+        assert!(rules.contains("ALWAYS translate and convert"));
+        assert!(rules.contains("MANDATORY"));
+        let hinglish = build_refinement_rules(&LanguageMode::HinglishRoman, &[], None);
+        assert!(hinglish.contains("Never output Devanagari script"));
+    }
+
+    #[test]
+    fn action_prompt_uses_placeholders_and_opt_in_profile_only() {
+        let without = build_action_prompt(&LanguageMode::English, "", None, None, &[]);
+        assert!(without.contains("[Your Name]"));
+        assert!(without.contains("NEVER fabricate"));
+        assert!(without.contains("PLAIN TEXT FIRST"));
+        assert!(without.contains("markdown stars"));
+        assert!(!without.contains("Verified user profile context"));
+        assert!(!without.contains("Default programming language"));
+
+        let with = build_action_prompt(
+            &LanguageMode::English,
+            "Java",
+            Some("- Name: Devansh\n- LinkedIn: https://linkedin.com/in/devansh"),
+            None,
+            &[],
+        );
+        assert!(with.contains("Default programming language"));
+        assert!(with.contains("Java"));
+        assert!(with.contains("Verified user profile context"));
+        assert!(with.contains("Devansh"));
+        assert!(with.contains("https://linkedin.com/in/devansh"));
+    }
+
+    #[test]
+    fn filters_whisper_silence_hallucinations_only() {
+        assert!(is_silence_hallucination(""));
+        assert!(is_silence_hallucination("..."));
+        assert!(is_silence_hallucination("Thank you for watching!"));
+        assert!(is_silence_hallucination("Subtitles by Amara.org"));
+        assert!(!is_silence_hallucination("Thank you"));
+        assert!(!is_silence_hallucination("Write fibonacci in Java"));
     }
 }

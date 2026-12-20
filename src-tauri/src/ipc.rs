@@ -3,7 +3,7 @@ use serde::Serialize;
 use tauri::Manager;
 use tauri::{AppHandle, State};
 
-use crate::controller::{self, AppState, DictationStatus, WorkspaceSnapshot};
+use crate::controller::{self, AppState, Capabilities, DictationStatus, WorkspaceSnapshot};
 use crate::overlay;
 use crate::providers::{self, ConnectionTestResult};
 use crate::settings::{AppSettings, ALLOWED_GEMINI_MODELS, ALLOWED_GROQ_MODELS, ALLOWED_HOTKEYS};
@@ -25,12 +25,14 @@ pub struct BootstrapPayload {
     pub autostart_enabled: bool,
     pub settings: AppSettings,
     pub vault: VaultStatus,
+    pub capabilities: Capabilities,
     pub status: DictationStatus,
     pub workspace: WorkspaceSnapshot,
     pub available_gemini_models: Vec<String>,
     pub available_groq_models: Vec<String>,
     pub available_speech_models: Vec<String>,
     pub available_hotkeys: Vec<String>,
+    pub taskbar_edge: Option<crate::settings::HandleEdge>,
 }
 
 #[tauri::command]
@@ -51,6 +53,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> BootstrapPay
         autostart_enabled,
         settings: state.get_settings(),
         vault: vault::status(),
+        capabilities: state.compute_capabilities(),
         status: state.get_status(),
         workspace: state.workspace_snapshot(),
         available_gemini_models: ALLOWED_GEMINI_MODELS
@@ -66,6 +69,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> BootstrapPay
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        taskbar_edge: overlay::taskbar_edge(),
     }
 }
 
@@ -79,9 +83,28 @@ pub fn save_settings(
     let saved = state.update_settings(settings)?;
 
     overlay::set_pet_size(saved.pet_size);
-    if saved.hotkey != prev.hotkey {
-        win32_ops::rebind_hotkey(&saved.hotkey);
+    if saved.pet_size != prev.pet_size {
+        overlay::refresh();
     }
+    if saved.hotkey != prev.hotkey
+        || saved.raw_hotkey != prev.raw_hotkey
+        || saved.toggle_lang_hotkey != prev.toggle_lang_hotkey
+        || saved.cycle_lang_hotkey != prev.cycle_lang_hotkey
+        || saved.mode_dictate_hotkey != prev.mode_dictate_hotkey
+        || saved.mode_action_hotkey != prev.mode_action_hotkey
+        || saved.mode_control_hotkey != prev.mode_control_hotkey
+    {
+        win32_ops::rebind_hotkeys(win32_ops::HotkeyBindings {
+            refined: saved.hotkey.clone(),
+            raw: saved.raw_hotkey.clone(),
+            toggle_lang: saved.toggle_lang_hotkey.clone(),
+            cycle_lang: saved.cycle_lang_hotkey.clone(),
+            mode_dictate: saved.mode_dictate_hotkey.clone(),
+            mode_action: saved.mode_action_hotkey.clone(),
+            mode_control: saved.mode_control_hotkey.clone(),
+        });
+    }
+    controller::emit_capabilities(&app);
     if saved.overlay_enabled != prev.overlay_enabled {
         overlay::set_visible(saved.overlay_enabled);
         #[cfg(desktop)]
@@ -107,17 +130,45 @@ pub fn save_settings(
 
 #[tauri::command]
 pub fn save_api_keys(
+    app: AppHandle,
     provider: crate::models::Provider,
     raw_keys: String,
 ) -> Result<VaultStatus, String> {
     vault::save_provider(provider, &raw_keys)?;
+    controller::emit_capabilities(&app);
     Ok(vault::status())
 }
 
 #[tauri::command]
-pub fn clear_api_keys(provider: crate::models::Provider) -> Result<VaultStatus, String> {
+pub fn clear_api_keys(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: crate::models::Provider,
+) -> Result<VaultStatus, String> {
     vault::clear_provider(provider)?;
+    if let Some(updated) = state.reconcile_active_mode() {
+        controller::emit_settings(&app, updated);
+    }
+    controller::emit_capabilities(&app);
     Ok(vault::status())
+}
+
+#[tauri::command]
+pub fn save_profile(
+    state: State<'_, AppState>,
+    profile: crate::storage::PersonalProfile,
+) -> Result<WorkspaceSnapshot, String> {
+    state.save_profile(profile)
+}
+
+#[tauri::command]
+pub fn confirm_control_plan(app: AppHandle) {
+    controller::confirm_pending_control(app);
+}
+
+#[tauri::command]
+pub fn cancel_control_plan(app: AppHandle) {
+    controller::cancel_pending_control(&app);
 }
 
 #[tauri::command]

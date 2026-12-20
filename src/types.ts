@@ -5,6 +5,13 @@ export type LanguageMode =
   | "hindi";
 
 export type DictationPhase = "idle" | "recording" | "refining" | "error";
+export type VoiceMode = "dictate" | "action" | "computer_use";
+
+export interface PendingControlPlan {
+  summary: string;
+  stepLabels: string[];
+  executedCount: number;
+}
 
 export type ViewId =
   | "studio"
@@ -12,6 +19,7 @@ export type ViewId =
   | "dictionary"
   | "snippets"
   | "styles"
+  | "shortcuts"
   | "insights"
   | "scratchpad"
   | "transforms"
@@ -38,8 +46,16 @@ export interface AppSettings {
   groqModel: string;
   groqFallbackModel: string;
   groqSttModel: string;
+  activeMode: VoiceMode;
   hotkey: string;
+  rawHotkey: string;
+  toggleLangHotkey: string;
+  cycleLangHotkey: string;
+  modeDictateHotkey: string;
+  modeActionHotkey: string;
+  modeControlHotkey: string;
   dictionary: string[];
+  preferredCodingLang: string;
   autoPaste: boolean;
   overlayEnabled: boolean;
   petSize: number;
@@ -117,11 +133,35 @@ export interface UsageStats {
 
 export type PetProgress = { xp: number; days: number[]; selected: number; until: number[] };
 
+export interface Capabilities {
+  configuredProviderCount: number;
+  hasLlm: boolean;
+  hasSpeech: boolean;
+  actionModeReady: boolean;
+  computerUseReady: boolean;
+  noteAiReady: boolean;
+}
+
+export interface PersonalProfile {
+  shareWithAi: boolean;
+  fullName: string;
+  role: string;
+  company: string;
+  email: string;
+  phone: string;
+  website: string;
+  linkedin: string;
+  github: string;
+  extraNote: string;
+}
+
 export interface WorkspaceSnapshot {
   pets?: PetProgress;
   history: HistoryEntry[];
   snippets: SnippetRule[];
   styles: AppStyleProfile[];
+  profile: PersonalProfile;
+  dailyWords?: Record<string, number>;
   stats: UsageStats;
 }
 
@@ -136,10 +176,12 @@ export interface BootstrapPayload {
   autostartEnabled: boolean;
   settings: AppSettings;
   vault: VaultStatus;
+  capabilities: Capabilities;
   status: DictationStatus;
   workspace: WorkspaceSnapshot;
   availableGeminiModels: string[];
   availableGroqModels: string[];
   availableSpeechModels: string[];
   availableHotkeys: string[];
+  taskbarEdge: HandleEdge | null;
 }

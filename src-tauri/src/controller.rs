@@ -10,15 +10,66 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::audio::{AudioMeter, RecordingSession};
 use crate::overlay::{self, OverlayMode};
 use crate::providers;
-use crate::settings::{self, AppSettings};
+use crate::settings::{self, AppSettings, VoiceMode};
 use crate::storage::{
-    self, AppStyleProfile, HistoryEntry, SnippetRule, UsageStats, WorkspaceData, MAX_HISTORY_ITEMS,
+    self, AppStyleProfile, HistoryEntry, PersonalProfile, SnippetRule, UsageStats, WorkspaceData,
+    MAX_HISTORY_ITEMS,
 };
 use crate::vault;
 use crate::win32_ops::{self, TargetWindow};
 
 pub const EVENT_STATUS: &str = "decibeat://status";
 pub const EVENT_WORKSPACE: &str = "decibeat://workspace";
+pub const EVENT_SETTINGS: &str = "decibeat://settings";
+pub const EVENT_CAPABILITIES: &str = "decibeat://capabilities";
+pub const EVENT_CONTROL_PENDING: &str = "decibeat://control-pending";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    pub configured_provider_count: usize,
+    pub has_llm: bool,
+    pub has_speech: bool,
+    pub action_mode_ready: bool,
+    pub computer_use_ready: bool,
+    pub note_ai_ready: bool,
+}
+
+fn provider_configured(status: &vault::VaultStatus, provider: crate::models::Provider) -> bool {
+    status.get(&provider).is_some_and(|k| k.configured)
+}
+
+pub fn capabilities_for(cfg: &AppSettings) -> Capabilities {
+    use crate::models::Provider::{Gemini, Groq};
+    let vs = vault::status();
+    let configured_provider_count = crate::models::ALL
+        .into_iter()
+        .filter(|p| provider_configured(&vs, *p))
+        .count();
+    let has_gemini = provider_configured(&vs, Gemini);
+    let has_groq_active = cfg.groq_enabled && provider_configured(&vs, Groq);
+    let has_groq_stt = has_groq_active && !cfg.groq_stt_model.trim().is_empty();
+    let writer_ready = cfg
+        .writer
+        .as_ref()
+        .is_some_and(|w| provider_configured(&vs, w.provider));
+    let writer_audio = cfg
+        .writer
+        .as_ref()
+        .is_some_and(|w| w.use_provider_audio && provider_configured(&vs, w.provider));
+    let has_llm = has_gemini || has_groq_active || writer_ready;
+    let has_speech = has_gemini || has_groq_stt || writer_audio;
+    let action_mode_ready = has_llm && has_speech;
+    let computer_use_ready = has_llm && has_speech;
+    Capabilities {
+        configured_provider_count,
+        has_llm,
+        has_speech,
+        action_mode_ready,
+        computer_use_ready,
+        note_ai_ready: false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +99,8 @@ pub struct WorkspaceSnapshot {
     pub history: Vec<HistoryEntry>,
     pub snippets: Vec<SnippetRule>,
     pub styles: Vec<AppStyleProfile>,
+    pub profile: PersonalProfile,
+    pub daily_words: std::collections::BTreeMap<i32, u64>,
     pub stats: UsageStats,
 }
 
@@ -57,6 +110,8 @@ struct ActiveSession {
     matched_style_name: Option<String>,
     matched_style_instruction: Option<String>,
     started_at: Instant,
+    raw_only: bool,
+    mode: VoiceMode,
 }
 
 /// Keeps only the most recent failed dictation WAV in memory for 1-click retry.
@@ -67,6 +122,8 @@ struct FailedAudio {
     target_window: Option<TargetWindow>,
     style_name: String,
     style_instruction: Option<String>,
+    raw_only: bool,
+    mode: VoiceMode,
 }
 
 pub struct AppState {
@@ -78,6 +135,7 @@ pub struct AppState {
     workspace: Mutex<WorkspaceData>,
     active: Mutex<Option<ActiveSession>>,
     last_failed_audio: Mutex<Option<FailedAudio>>,
+    pending_control: Mutex<Option<crate::computer_use::PendingControlPlan>>,
     phase: Mutex<DictationPhase>,
     last_error: Mutex<Option<String>>,
 }
@@ -86,19 +144,49 @@ impl AppState {
     pub fn new() -> Self {
         let mut workspace = storage::load_workspace();
         workspace.pets.import_days(&workspace.history);
+        workspace.seed_ledger_if_empty();
         workspace.pets.sync();
+        let mut loaded_settings = settings::load_settings();
+        let init_caps = capabilities_for(&loaded_settings);
+        if (loaded_settings.active_mode == VoiceMode::Action && !init_caps.action_mode_ready)
+            || (loaded_settings.active_mode == VoiceMode::ComputerUse
+                && !init_caps.computer_use_ready)
+        {
+            loaded_settings.active_mode = VoiceMode::Dictate;
+        }
         Self {
             started_at: Instant::now(),
             quit_requested: AtomicBool::new(false),
             meter: AudioMeter::new(),
             http_client: providers::build_shared_client(),
-            settings: Mutex::new(settings::load_settings()),
+            settings: Mutex::new(loaded_settings),
             workspace: Mutex::new(workspace),
             active: Mutex::new(None),
             last_failed_audio: Mutex::new(None),
+            pending_control: Mutex::new(None),
             phase: Mutex::new(DictationPhase::Idle),
             last_error: Mutex::new(None),
         }
+    }
+
+    pub fn compute_capabilities(&self) -> Capabilities {
+        capabilities_for(&self.get_settings())
+    }
+
+    pub fn reconcile_active_mode(&self) -> Option<AppSettings> {
+        let mut cfg = self.get_settings();
+        let caps = capabilities_for(&cfg);
+        if (cfg.active_mode == VoiceMode::Action && !caps.action_mode_ready)
+            || (cfg.active_mode == VoiceMode::ComputerUse && !caps.computer_use_ready)
+        {
+            cfg.active_mode = VoiceMode::Dictate;
+            let _ = settings::save_settings(&cfg);
+            if let Ok(mut guard) = self.settings.lock() {
+                *guard = cfg.clone();
+            }
+            return Some(cfg);
+        }
+        None
     }
 
     pub fn uptime_ms(&self) -> u64 {
@@ -121,7 +209,13 @@ impl AppState {
         if let Some(writer) = &updated.writer {
             writer.validate()?;
         }
-        let clean = updated.sanitize();
+        let mut clean = updated.sanitize();
+        let caps = capabilities_for(&clean);
+        if (clean.active_mode == VoiceMode::Action && !caps.action_mode_ready)
+            || (clean.active_mode == VoiceMode::ComputerUse && !caps.computer_use_ready)
+        {
+            clean.active_mode = VoiceMode::Dictate;
+        }
         settings::save_settings(&clean)?;
         if let Ok(mut guard) = self.settings.lock() {
             *guard = clean.clone();
@@ -205,16 +299,20 @@ impl AppState {
         match self.workspace.lock() {
             Ok(g) => WorkspaceSnapshot {
                 pets: g.pets.clone(),
-                stats: storage::compute_stats(&g.history),
+                stats: storage::compute_workspace_stats(&g),
                 history: g.history.iter().cloned().collect(),
                 snippets: g.snippets.clone(),
                 styles: g.styles.clone(),
+                profile: g.profile.clone(),
+                daily_words: g.ledger.daily_words.clone(),
             },
             Err(_) => WorkspaceSnapshot {
                 pets: Default::default(),
                 history: Vec::new(),
                 snippets: Vec::new(),
                 styles: Vec::new(),
+                profile: PersonalProfile::default(),
+                daily_words: Default::default(),
                 stats: UsageStats {
                     total_words: 0,
                     total_sessions: 0,
@@ -242,11 +340,18 @@ impl AppState {
         *guard = next;
         Ok(WorkspaceSnapshot {
             pets: guard.pets.clone(),
-            stats: storage::compute_stats(&guard.history),
+            stats: storage::compute_workspace_stats(&guard),
             history: guard.history.iter().cloned().collect(),
             snippets: guard.snippets.clone(),
             styles: guard.styles.clone(),
+            profile: guard.profile.clone(),
+            daily_words: guard.ledger.daily_words.clone(),
         })
+    }
+
+    pub fn save_profile(&self, profile: PersonalProfile) -> Result<WorkspaceSnapshot, String> {
+        let clean = profile.sanitize();
+        self.mutate_workspace(|w| w.profile = clean)
     }
 
     pub fn set_history_dismissed(
@@ -270,6 +375,7 @@ impl AppState {
             return Err(err);
         }
         data.pets.sync();
+        overlay::refresh();
         Ok(data.pets.clone())
     }
 
@@ -384,7 +490,115 @@ pub fn emit_workspace(app: &AppHandle, snapshot: WorkspaceSnapshot) {
     let _ = app.emit(EVENT_WORKSPACE, snapshot);
 }
 
+pub fn emit_settings(app: &AppHandle, settings: AppSettings) {
+    let _ = app.emit(EVENT_SETTINGS, settings);
+}
+
+pub fn emit_capabilities(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let caps = state.compute_capabilities();
+    let cfg = state.get_settings();
+    overlay::set_switcher_state(
+        cfg.active_mode,
+        caps.action_mode_ready,
+        caps.computer_use_ready,
+        cfg.language_mode,
+    );
+    let _ = app.emit(EVENT_CAPABILITIES, caps);
+}
+
+pub fn emit_control_pending(
+    app: &AppHandle,
+    pending: Option<crate::computer_use::PendingControlPlan>,
+) {
+    let _ = app.emit(EVENT_CONTROL_PENDING, pending);
+}
+
+pub fn set_voice_mode(app: &AppHandle, mode: VoiceMode) {
+    let state = app.state::<AppState>();
+    let caps = state.compute_capabilities();
+    if (mode == VoiceMode::Action && !caps.action_mode_ready)
+        || (mode == VoiceMode::ComputerUse && !caps.computer_use_ready)
+    {
+        overlay::show_toast("Connect AI");
+        return;
+    }
+    let mut cfg = state.get_settings();
+    cfg.active_mode = mode;
+    match state.update_settings(cfg) {
+        Ok(saved) => {
+            overlay::set_switcher_state(
+                saved.active_mode,
+                caps.action_mode_ready,
+                caps.computer_use_ready,
+                saved.language_mode,
+            );
+            overlay::show_toast(saved.active_mode.toast_label());
+            emit_settings(app, saved);
+        }
+        Err(err) => eprintln!("[decibeat] Failed to switch mode: {err}"),
+    }
+}
+
+pub fn confirm_pending_control(app: AppHandle) {
+    let maybe_plan = app
+        .state::<AppState>()
+        .pending_control
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    emit_control_pending(&app, None);
+    let Some(plan) = maybe_plan else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let res =
+            tokio::task::spawn_blocking(move || crate::computer_use::run_confirmed_steps(&plan))
+                .await;
+        let st = app.state::<AppState>();
+        match res {
+            Ok(Ok(outcome)) => {
+                let _ = st.mutate_workspace(|w| {
+                    w.record_control_audit(
+                        unix_timestamp_ms(),
+                        &outcome.summary,
+                        outcome.executed_steps,
+                        true,
+                    );
+                });
+                st.set_phase(DictationPhase::Idle, None);
+                overlay::show_toast(&outcome.message);
+                overlay::set_mode(OverlayMode::Done);
+                emit_status(&app);
+            }
+            Ok(Err(err)) => {
+                let _ = st.mutate_workspace(|w| {
+                    w.record_control_audit(unix_timestamp_ms(), "Confirmed step failed", 0, false);
+                });
+                set_error(&app, err);
+            }
+            Err(err) => set_error(&app, format!("Control task failed: {err}")),
+        }
+    });
+}
+
+pub fn cancel_pending_control(app: &AppHandle) {
+    if let Ok(mut g) = app.state::<AppState>().pending_control.lock() {
+        *g = None;
+    }
+    emit_control_pending(app, None);
+    overlay::show_toast("Cancelled");
+    let state = app.state::<AppState>();
+    state.set_phase(DictationPhase::Idle, None);
+    overlay::set_mode(OverlayMode::Idle);
+    emit_status(app);
+}
+
 pub fn toggle_dictation(app: &AppHandle) {
+    toggle_dictation_mode(app, false);
+}
+
+pub fn toggle_dictation_mode(app: &AppHandle, raw_only: bool) {
     let phase = app
         .state::<AppState>()
         .phase
@@ -394,7 +608,7 @@ pub fn toggle_dictation(app: &AppHandle) {
 
     match phase {
         DictationPhase::Idle | DictationPhase::Error => {
-            if let Err(err) = start_dictation(app) {
+            if let Err(err) = start_dictation_mode(app, raw_only) {
                 set_error(app, err);
             }
         }
@@ -403,7 +617,59 @@ pub fn toggle_dictation(app: &AppHandle) {
     }
 }
 
+pub fn toggle_english_hinglish(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut cfg = state.get_settings();
+    cfg.language_mode = match cfg.language_mode {
+        settings::LanguageMode::English => settings::LanguageMode::HinglishRoman,
+        _ => settings::LanguageMode::English,
+    };
+    match state.update_settings(cfg) {
+        Ok(saved) => {
+            let caps = state.compute_capabilities();
+            overlay::set_switcher_state(
+                saved.active_mode,
+                caps.action_mode_ready,
+                caps.computer_use_ready,
+                saved.language_mode,
+            );
+            overlay::show_toast(saved.language_mode.toast_label());
+            emit_settings(app, saved);
+        }
+        Err(err) => eprintln!("[decibeat] Failed to toggle language: {err}"),
+    }
+}
+
+pub fn cycle_language_mode(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut cfg = state.get_settings();
+    cfg.language_mode = match cfg.language_mode {
+        settings::LanguageMode::HinglishRoman => settings::LanguageMode::HinglishDevanagari,
+        settings::LanguageMode::HinglishDevanagari => settings::LanguageMode::English,
+        settings::LanguageMode::English => settings::LanguageMode::Hindi,
+        settings::LanguageMode::Hindi => settings::LanguageMode::HinglishRoman,
+    };
+    match state.update_settings(cfg) {
+        Ok(saved) => {
+            let caps = state.compute_capabilities();
+            overlay::set_switcher_state(
+                saved.active_mode,
+                caps.action_mode_ready,
+                caps.computer_use_ready,
+                saved.language_mode,
+            );
+            overlay::show_toast(saved.language_mode.toast_label());
+            emit_settings(app, saved);
+        }
+        Err(err) => eprintln!("[decibeat] Failed to cycle language: {err}"),
+    }
+}
+
 pub fn start_dictation(app: &AppHandle) -> Result<(), String> {
+    start_dictation_mode(app, false)
+}
+
+pub fn start_dictation_mode(app: &AppHandle, raw_only: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
 
     let (gemini_keys, _) = vault::load_gemini_keys_with_source().unwrap_or_default();
@@ -461,6 +727,17 @@ pub fn start_dictation(app: &AppHandle) -> Result<(), String> {
     }
     let recording = RecordingSession::start(state.meter.clone())?;
 
+    let caps = capabilities_for(&cfg);
+    let session_mode = if raw_only {
+        VoiceMode::Dictate
+    } else if cfg.active_mode == VoiceMode::Action && caps.action_mode_ready {
+        VoiceMode::Action
+    } else if cfg.active_mode == VoiceMode::ComputerUse && caps.computer_use_ready {
+        VoiceMode::ComputerUse
+    } else {
+        VoiceMode::Dictate
+    };
+
     if let Ok(mut guard) = state.active.lock() {
         *guard = Some(ActiveSession {
             recording,
@@ -468,6 +745,8 @@ pub fn start_dictation(app: &AppHandle) -> Result<(), String> {
             matched_style_name,
             matched_style_instruction,
             started_at: Instant::now(),
+            raw_only,
+            mode: session_mode,
         });
     }
     state.set_phase(DictationPhase::Recording, None);
@@ -500,13 +779,41 @@ pub fn stop_and_process(app: AppHandle) {
 
     let cfg = state.get_settings();
     let client = state.http_client.clone();
-    let target_window = session.target_window;
-    let style_name = session.matched_style_name.unwrap_or_default();
-    let style_instruction = session.matched_style_instruction;
-    let snippets = state
+    // Capture the live focused external app at stop time (universal across all apps, never pinned to start window).
+    let live_target =
+        win32_ops::capture_foreground_window().filter(|w| win32_ops::is_external_window(w.hwnd));
+    let target_window = live_target.or_else(|| {
+        session
+            .target_window
+            .filter(|w| win32_ops::is_external_window(w.hwnd))
+    });
+    let (style_name, style_instruction) = if let Some(ref tgt) = target_window {
+        state
+            .workspace
+            .lock()
+            .ok()
+            .and_then(|w| {
+                storage::match_style_for_window(&tgt.title, &w.styles)
+                    .map(|st| (st.name.clone(), Some(st.instruction.clone())))
+            })
+            .unwrap_or_else(|| {
+                (
+                    session.matched_style_name.unwrap_or_default(),
+                    session.matched_style_instruction,
+                )
+            })
+    } else {
+        (
+            session.matched_style_name.unwrap_or_default(),
+            session.matched_style_instruction,
+        )
+    };
+    let raw_only = session.raw_only;
+    let mode = session.mode;
+    let (snippets, profile) = state
         .workspace
         .lock()
-        .map(|w| w.snippets.clone())
+        .map(|w| (w.snippets.clone(), w.profile.clone()))
         .unwrap_or_default();
 
     tauri::async_runtime::spawn(async move {
@@ -522,6 +829,13 @@ pub fn stop_and_process(app: AppHandle) {
                 return;
             }
         };
+        if audio.wav_bytes.is_empty() {
+            let st = app.state::<AppState>();
+            st.set_phase(DictationPhase::Idle, None);
+            overlay::set_mode(OverlayMode::Idle);
+            emit_status(&app);
+            return;
+        }
 
         let failed_payload = FailedAudio {
             wav_bytes: audio.wav_bytes,
@@ -529,8 +843,10 @@ pub fn stop_and_process(app: AppHandle) {
             target_window,
             style_name,
             style_instruction,
+            raw_only,
+            mode,
         };
-        process_audio_payload(app, client, cfg, snippets, failed_payload).await;
+        process_audio_payload(app, client, cfg, snippets, profile, failed_payload).await;
     });
 }
 
@@ -559,14 +875,14 @@ pub fn retry_last_dictation(app: AppHandle) {
 
     let cfg = state.get_settings();
     let client = state.http_client.clone();
-    let snippets = state
+    let (snippets, profile) = state
         .workspace
         .lock()
-        .map(|w| w.snippets.clone())
+        .map(|w| (w.snippets.clone(), w.profile.clone()))
         .unwrap_or_default();
 
     tauri::async_runtime::spawn(async move {
-        process_audio_payload(app, client, cfg, snippets, payload).await;
+        process_audio_payload(app, client, cfg, snippets, profile, payload).await;
     });
 }
 
@@ -585,6 +901,7 @@ async fn process_audio_payload(
     client: reqwest::Client,
     cfg: AppSettings,
     snippets: Vec<SnippetRule>,
+    profile: PersonalProfile,
     payload: FailedAudio,
 ) {
     let gemini_keys = vault::load_gemini_keys_with_source()
@@ -594,23 +911,211 @@ async fn process_audio_payload(
         .map(|(k, _)| k)
         .unwrap_or_default();
 
-    let result = providers::transcribe_and_refine(
-        &client,
-        &payload.wav_bytes,
-        &gemini_keys,
-        &groq_keys,
-        cfg.groq_enabled,
-        &cfg.primary_model,
-        &cfg.fallback_model,
-        &cfg.groq_model,
-        &cfg.groq_fallback_model,
-        &cfg.groq_stt_model,
-        cfg.writer.as_ref(),
-        &cfg.language_mode,
-        &cfg.dictionary,
-        payload.style_instruction.as_deref(),
-    )
-    .await;
+    if payload.mode == VoiceMode::ComputerUse && !payload.raw_only {
+        let active_title = payload.target_window.as_ref().map(|t| t.title.clone());
+        let cmd_res = crate::computer_use::planner::transcribe_command(
+            &client,
+            &payload.wav_bytes,
+            &gemini_keys,
+            &groq_keys,
+            cfg.groq_enabled,
+            &cfg.primary_model,
+            &cfg.fallback_model,
+            &cfg.groq_stt_model,
+            cfg.writer.as_ref(),
+        )
+        .await;
+        let (cmd_text, _speech) = match cmd_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut guard) = app.state::<AppState>().last_failed_audio.lock() {
+                    *guard = Some(payload);
+                }
+                set_error(&app, err);
+                return;
+            }
+        };
+        if cmd_text.trim().is_empty() {
+            let st = app.state::<AppState>();
+            st.set_phase(DictationPhase::Idle, None);
+            overlay::set_mode(OverlayMode::Idle);
+            emit_status(&app);
+            return;
+        }
+        let open_wins = crate::computer_use::list_open_windows_if_needed(&cmd_text);
+        let plan_res = crate::computer_use::planner::plan_command(
+            &client,
+            &cmd_text,
+            active_title.as_deref(),
+            &open_wins,
+            None,
+            &gemini_keys,
+            &groq_keys,
+            cfg.groq_enabled,
+            &cfg.primary_model,
+            &cfg.fallback_model,
+            &cfg.groq_model,
+            &cfg.groq_fallback_model,
+            cfg.writer.as_ref(),
+        )
+        .await;
+        let (plan, _planner_model) = match plan_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut guard) = app.state::<AppState>().last_failed_audio.lock() {
+                    *guard = Some(payload);
+                }
+                set_error(&app, err);
+                return;
+            }
+        };
+        let summary_for_exec = plan.summary.clone();
+        let steps_for_exec = plan.steps.clone();
+        let exec_res = tokio::task::spawn_blocking(move || {
+            crate::computer_use::run_steps_tracked(&summary_for_exec, &steps_for_exec)
+        })
+        .await;
+        let final_exec = match exec_res {
+            Ok(Err(fail)) if fail.error.starts_with("No open window matching") => {
+                // One bounded adaptive RAG replan turn using fresh redacted open windows
+                // and completed step progress so earlier subtasks are never repeated.
+                let fresh_wins = crate::computer_use::executor::list_open_window_titles();
+                let feedback = if fail.completed_labels.is_empty() {
+                    fail.error.clone()
+                } else {
+                    format!(
+                        "Already completed {} step(s): {}. Failed at '{}': {}. Emit ONLY the remaining steps — do NOT repeat completed steps.",
+                        fail.executed_count,
+                        fail.completed_labels.join(" -> "),
+                        fail.failed_label,
+                        fail.error
+                    )
+                };
+                match crate::computer_use::planner::plan_command(
+                    &client,
+                    &cmd_text,
+                    active_title.as_deref(),
+                    &fresh_wins,
+                    Some(&feedback),
+                    &gemini_keys,
+                    &groq_keys,
+                    cfg.groq_enabled,
+                    &cfg.primary_model,
+                    &cfg.fallback_model,
+                    &cfg.groq_model,
+                    &cfg.groq_fallback_model,
+                    cfg.writer.as_ref(),
+                )
+                .await
+                {
+                    Ok((retry_plan, _)) => {
+                        let rs = retry_plan.summary.clone();
+                        let rst = retry_plan.steps.clone();
+                        let prior = fail.executed_count;
+                        tokio::task::spawn_blocking(move || {
+                            crate::computer_use::run_steps_until_gate(&rs, &rst).map(|mut o| {
+                                o.executed_steps = o.executed_steps.saturating_add(prior);
+                                o
+                            })
+                        })
+                        .await
+                    }
+                    Err(replan_err) => Ok(Err(replan_err)),
+                }
+            }
+            Ok(Err(fail)) => Ok(Err(fail.error)),
+            Ok(Ok(out)) => Ok(Ok(out)),
+            Err(err) => Err(err),
+        };
+
+        let st = app.state::<AppState>();
+        if let Ok(mut guard) = st.last_failed_audio.lock() {
+            *guard = None;
+        }
+        match final_exec {
+            Ok(Ok(outcome)) => {
+                let _ = st.mutate_workspace(|w| {
+                    w.pets.earn(unix_timestamp_ms(), false);
+                    w.record_control_audit(
+                        unix_timestamp_ms(),
+                        &outcome.summary,
+                        outcome.executed_steps,
+                        true,
+                    );
+                });
+                if let Some(pending) = outcome.pending {
+                    if let Ok(mut g) = st.pending_control.lock() {
+                        *g = Some(pending.clone());
+                    }
+                    st.set_phase(DictationPhase::Idle, None);
+                    overlay::show_toast("Confirm required");
+                    overlay::set_mode(OverlayMode::Idle);
+                    emit_status(&app);
+                    emit_control_pending(&app, Some(pending));
+                    #[cfg(desktop)]
+                    if let Err(err) = crate::open_or_create_main_window(&app) {
+                        eprintln!("[decibeat] Failed to open confirm dialog window: {err}");
+                    }
+                } else {
+                    st.set_phase(DictationPhase::Idle, None);
+                    overlay::show_toast(&outcome.message);
+                    overlay::set_mode(OverlayMode::Done);
+                    emit_status(&app);
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = st.mutate_workspace(|w| {
+                    w.record_control_audit(unix_timestamp_ms(), &plan.summary, 0, false);
+                });
+                set_error(&app, err);
+            }
+            Err(err) => set_error(&app, format!("Control task failed: {err}")),
+        }
+        return;
+    }
+
+    let is_action = payload.mode == VoiceMode::Action && !payload.raw_only;
+    let result = if is_action {
+        providers::run_ai_action(
+            &client,
+            &payload.wav_bytes,
+            &gemini_keys,
+            &groq_keys,
+            cfg.groq_enabled,
+            &cfg.primary_model,
+            &cfg.fallback_model,
+            &cfg.groq_model,
+            &cfg.groq_fallback_model,
+            &cfg.groq_stt_model,
+            cfg.writer.as_ref(),
+            &cfg.language_mode,
+            &cfg.preferred_coding_lang,
+            &cfg.dictionary,
+            payload.style_instruction.as_deref(),
+            &profile,
+            &snippets,
+        )
+        .await
+    } else {
+        providers::transcribe_and_refine(
+            &client,
+            &payload.wav_bytes,
+            &gemini_keys,
+            &groq_keys,
+            cfg.groq_enabled,
+            &cfg.primary_model,
+            &cfg.fallback_model,
+            &cfg.groq_model,
+            &cfg.groq_fallback_model,
+            &cfg.groq_stt_model,
+            cfg.writer.as_ref(),
+            &cfg.language_mode,
+            &cfg.dictionary,
+            payload.style_instruction.as_deref(),
+            payload.raw_only,
+        )
+        .await
+    };
 
     match result {
         Ok(tx) => {
@@ -618,7 +1123,11 @@ async fn process_audio_payload(
             if let Ok(mut guard) = st.last_failed_audio.lock() {
                 *guard = None;
             }
-            let final_text = storage::apply_snippets(&tx.refined_text, &snippets);
+            let final_text = if payload.raw_only || is_action {
+                tx.refined_text
+            } else {
+                storage::apply_snippets(&tx.refined_text, &snippets)
+            };
             if final_text.trim().is_empty() {
                 st.set_phase(DictationPhase::Idle, None);
                 overlay::set_mode(OverlayMode::Idle);
@@ -626,23 +1135,44 @@ async fn process_audio_payload(
                 return;
             }
 
+            // Resolve destination universally at paste time: live focused external window always wins
+            // so switching cursor mid-generation never yanks focus back to an older window.
+            let final_target = win32_ops::capture_foreground_window()
+                .filter(|w| win32_ops::is_external_window(w.hwnd))
+                .or_else(|| {
+                    payload
+                        .target_window
+                        .clone()
+                        .filter(|w| win32_ops::is_external_window(w.hwnd))
+                });
+
             let mut pasted = false;
+            let mut copied_fallback = false;
             if cfg.auto_paste {
                 let text_to_paste = final_text.clone();
-                let tgt = payload.target_window.clone();
+                let tgt = final_target.clone();
                 let paste_res = tokio::task::spawn_blocking(move || {
                     win32_ops::inject_text(&text_to_paste, tgt.as_ref())
                 })
                 .await;
                 match paste_res {
                     Ok(Ok(confirmed)) => pasted = confirmed,
-                    Ok(Err(err)) => eprintln!("[decibeat] Paste warning: {err}"),
-                    Err(err) => eprintln!("[decibeat] Paste task join error: {err}"),
+                    Ok(Err(err)) => {
+                        eprintln!("[decibeat] Paste warning: {err}");
+                        if win32_ops::copy_text_to_clipboard(&final_text).is_ok() {
+                            copied_fallback = true;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[decibeat] Paste task join error: {err}");
+                        if win32_ops::copy_text_to_clipboard(&final_text).is_ok() {
+                            copied_fallback = true;
+                        }
+                    }
                 }
             }
 
-            let target_app = payload
-                .target_window
+            let target_app = final_target
                 .as_ref()
                 .map(|t| t.title.clone())
                 .filter(|t| !t.trim().is_empty())
@@ -654,10 +1184,13 @@ async fn process_audio_payload(
                 if w.history.len() >= MAX_HISTORY_ITEMS {
                     w.history.pop_back();
                 }
-                w.pets.earn(unix_timestamp_ms(), false);
+                let now_ms = unix_timestamp_ms();
+                let words = final_text.split_whitespace().count() as u64;
+                w.pets.earn(now_ms, false);
+                w.record_ledger(now_ms, words, tx.latency_ms);
                 w.history.push_front(HistoryEntry {
                     id,
-                    timestamp_ms: unix_timestamp_ms(),
+                    timestamp_ms: now_ms,
                     duration_ms: payload.duration_ms,
                     latency_ms: tx.latency_ms,
                     model_used: tx.model_used,
@@ -671,12 +1204,21 @@ async fn process_audio_payload(
                 });
             });
 
-            st.set_phase(DictationPhase::Idle, None);
-            overlay::set_mode(if pasted {
-                OverlayMode::Done
+            if copied_fallback {
+                st.set_phase(
+                    DictationPhase::Idle,
+                    Some("Couldn't reach cursor — text copied. Press Ctrl+V.".to_string()),
+                );
+                overlay::show_toast("Copied");
+                overlay::set_mode(OverlayMode::Idle);
             } else {
-                OverlayMode::Idle
-            });
+                st.set_phase(DictationPhase::Idle, None);
+                overlay::set_mode(if pasted {
+                    OverlayMode::Done
+                } else {
+                    OverlayMode::Idle
+                });
+            }
             emit_status(&app);
             match snap_res {
                 Ok(snap) => emit_workspace(&app, snap),

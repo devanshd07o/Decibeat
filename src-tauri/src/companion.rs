@@ -10,16 +10,46 @@ pub fn draw(
 ) {
     let mut depth = vec![f32::NEG_INFINITY; pixels.len()];
     use crate::overlay::OverlayMode::*;
-    let [ox, mut oy] = center;
+    let [mut ox, mut oy] = center;
     let happy = mode == Done;
-    if happy {
-        oy -= scale * 0.19 * (t * std::f32::consts::TAU / 0.45).sin().abs();
-    }
-    let turn = if mode == Refining {
+    let mut wink_right = false;
+    let mut turn = if mode == Refining {
         t * std::f32::consts::TAU / 0.84
     } else {
         0.
     };
+    if happy {
+        // Unique celebration / laugh style per upgraded pet tier.
+        match id {
+            // Tempo: rhythmic double-hop + playful sway
+            0 => {
+                let s = (t * std::f32::consts::TAU / 0.44).sin();
+                oy -= scale * 0.21 * s.abs();
+                ox += scale * 0.05 * (t * std::f32::consts::TAU / 0.88).sin();
+            }
+            // Lyra: gentle twinkle spin + cute wink
+            1 => {
+                oy -= scale * 0.14 * (0.5 + 0.5 * (t * 6.0).sin());
+                turn = 0.35 * (t * 7.0).sin();
+                wink_right = true;
+            }
+            // Riff: bouncy rock-tilt laugh
+            2 => {
+                oy -= scale * 0.24 * (t * std::f32::consts::TAU / 0.38).sin().abs();
+                turn = 0.28 * (t * 9.0).sin();
+            }
+            // Orion: crisp orbital bow
+            3 => {
+                oy -= scale * 0.12 * (t * 5.0).sin().abs();
+                turn = (t * std::f32::consts::TAU / 0.90).sin() * 0.45;
+            }
+            // Zenith: regal slow levitation
+            _ => {
+                oy -= scale * (0.18 + 0.08 * (t * 4.5).sin());
+                turn = 0.18 * (t * 4.5).cos();
+            }
+        }
+    }
     let (sin, cos) = turn.sin_cos();
     let height = pixels.len() / width;
     let mut orb = |[x, y, z]: [f32; 3], [a, b, c]: [f32; 3], angle: f32, color: u32| {
@@ -89,15 +119,16 @@ pub fn draw(
             s * 0.16,
             trim,
         );
+        let eye_open = if wink_right && s > 0. { 0.14 } else { blink };
         orb(
             [s * 0.34, 0.02, 0.738],
-            [0.11, 0.17 * blink, 0.075],
+            [0.11, 0.17 * eye_open, 0.075],
             0.,
             dark,
         );
         orb(
-            [s * 0.34 - 0.031, 0.02 + 0.057 * blink, 0.809],
-            [0.036, 0.041 * blink, 0.018],
+            [s * 0.34 - 0.031, 0.02 + 0.057 * eye_open, 0.809],
+            [0.036, 0.041 * eye_open, 0.018],
             0.,
             0xffffff,
         );
@@ -149,10 +180,25 @@ pub fn draw(
                 );
             }
         }
-        orb([0., 0.62, 0.65], [0.12, 0.17, 0.09], 0., 0x19e9ef);
+        orb(
+            [0., 0.62, 0.65],
+            [0.12, 0.17, 0.09],
+            0.,
+            if happy && id == 4 {
+                0xffdf5e
+            } else if happy && id == 3 {
+                0x6cfaff
+            } else {
+                0x19e9ef
+            },
+        );
     }
     if happy || mode == Recording {
-        let h = if happy {
+        let h = if happy && id == 2 {
+            0.125
+        } else if happy && id == 4 {
+            0.075
+        } else if happy {
             0.098
         } else {
             0.05 + 0.023 * (t * 15.).sin()

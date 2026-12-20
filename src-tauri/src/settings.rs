@@ -8,6 +8,12 @@ pub const DEFAULT_FALLBACK_MODEL: &str = "gemini-3.1-flash-lite";
 pub const DEFAULT_GROQ_MODEL: &str = "openai/gpt-oss-20b";
 pub const DEFAULT_GROQ_FALLBACK_MODEL: &str = "openai/gpt-oss-120b";
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
+pub const DEFAULT_RAW_HOTKEY: &str = "Ctrl+Alt+R";
+pub const DEFAULT_TOGGLE_LANG_HOTKEY: &str = "Ctrl+Alt+L";
+pub const DEFAULT_CYCLE_LANG_HOTKEY: &str = "Ctrl+Alt+G";
+pub const DEFAULT_MODE_DICTATE_HOTKEY: &str = "Ctrl+Shift+1";
+pub const DEFAULT_MODE_ACTION_HOTKEY: &str = "Ctrl+Shift+2";
+pub const DEFAULT_MODE_CONTROL_HOTKEY: &str = "Ctrl+Shift+3";
 
 pub const ALLOWED_GEMINI_MODELS: &[&str] = &[
     DEFAULT_PRIMARY_MODEL,
@@ -24,11 +30,23 @@ pub const ALLOWED_HOTKEYS: &[&str] = &[
     "Ctrl+Alt+Space",
     "Ctrl+Alt+D",
     "Alt+D",
+    "Ctrl+Alt+R",
+    "Ctrl+Alt+L",
+    "Ctrl+Alt+G",
+    "Ctrl+Shift+R",
+    "Ctrl+Shift+L",
+    "Ctrl+Shift+E",
+    "Ctrl+Shift+1",
+    "Ctrl+Shift+2",
+    "Ctrl+Shift+3",
+    "Ctrl+Shift+4",
+    "Ctrl+Shift+-",
     "F8",
     "F9",
+    "F10",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguageMode {
     HinglishRoman,
@@ -41,16 +59,16 @@ impl LanguageMode {
     pub fn as_instruction(&self) -> &'static str {
         match self {
             Self::HinglishRoman => {
-                "Output natural Hinglish written strictly in Roman (Latin) script for Hindi words and standard English spelling for English words."
+                "Regardless of which language or mix of languages the speaker uses (Hindi, English, or any other language), ALWAYS convert and fit the final output naturally into Hinglish written strictly in Roman (Latin) script for Hindi words and standard English spelling for English/technical terms. Never output Devanagari script."
             }
             Self::HinglishDevanagari => {
-                "Output natural Hinglish using Devanagari script for Hindi words and standard Latin English script for English technical/common words."
+                "Regardless of which language or mix of languages the speaker uses (Hindi, English, or any other language), ALWAYS convert and fit the final output naturally into Hinglish using Devanagari script for Hindi words and standard Latin English script for English/technical words."
             }
             Self::English => {
-                "Output crisp, natural English. If the speaker briefly uses a Hindi phrase, translate smoothly unless it is a proper noun or common Indian term."
+                "Regardless of which language or mix of languages the speaker uses (even if spoken entirely in Hindi, Hinglish, or any other language), ALWAYS translate and convert the entire output into crisp, natural, fluent English. Preserve only proper nouns, code identifiers, paths, and URLs verbatim."
             }
             Self::Hindi => {
-                "Output clear, natural Hindi in Devanagari script, preserving English technical terms and proper nouns where natural."
+                "Regardless of which language or mix of languages the speaker uses (even if spoken entirely in English or mixed Hinglish), ALWAYS translate and convert the output into clear, natural Hindi written in Devanagari script. Preserve only proper nouns, code identifiers, paths, URLs, and essential technical terms where natural."
             }
         }
     }
@@ -61,6 +79,15 @@ impl LanguageMode {
             Self::HinglishDevanagari => "ह-En",
             Self::English => "EN",
             Self::Hindi => "हिं",
+        }
+    }
+
+    pub fn toast_label(&self) -> &'static str {
+        match self {
+            Self::HinglishRoman => "Hinglish",
+            Self::HinglishDevanagari => "ह-En",
+            Self::English => "English",
+            Self::Hindi => "हिन्दी",
         }
     }
 }
@@ -81,6 +108,26 @@ pub enum HandleEdge {
     Bottom,
     Left,
     Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    Action,
+    ComputerUse,
+    #[default]
+    #[serde(other)]
+    Dictate,
+}
+
+impl VoiceMode {
+    pub fn toast_label(self) -> &'static str {
+        match self {
+            Self::Dictate => "Dictate",
+            Self::Action => "Action",
+            Self::ComputerUse => "Control",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -107,8 +154,16 @@ pub struct AppSettings {
     pub groq_fallback_model: String,
     /// Optional user-specified audio model ID if their provider enables direct Groq STT.
     pub groq_stt_model: String,
+    pub active_mode: VoiceMode,
     pub hotkey: String,
+    pub raw_hotkey: String,
+    pub toggle_lang_hotkey: String,
+    pub cycle_lang_hotkey: String,
+    pub mode_dictate_hotkey: String,
+    pub mode_action_hotkey: String,
+    pub mode_control_hotkey: String,
     pub dictionary: Vec<String>,
+    pub preferred_coding_lang: String,
     pub auto_paste: bool,
     pub overlay_enabled: bool,
     pub pet_size: u8,
@@ -131,8 +186,16 @@ impl Default for AppSettings {
             groq_model: DEFAULT_GROQ_MODEL.to_string(),
             groq_fallback_model: DEFAULT_GROQ_FALLBACK_MODEL.to_string(),
             groq_stt_model: String::new(),
+            active_mode: VoiceMode::Dictate,
             hotkey: DEFAULT_HOTKEY.to_string(),
+            raw_hotkey: DEFAULT_RAW_HOTKEY.to_string(),
+            toggle_lang_hotkey: DEFAULT_TOGGLE_LANG_HOTKEY.to_string(),
+            cycle_lang_hotkey: DEFAULT_CYCLE_LANG_HOTKEY.to_string(),
+            mode_dictate_hotkey: DEFAULT_MODE_DICTATE_HOTKEY.to_string(),
+            mode_action_hotkey: DEFAULT_MODE_ACTION_HOTKEY.to_string(),
+            mode_control_hotkey: DEFAULT_MODE_CONTROL_HOTKEY.to_string(),
             dictionary: Vec::new(),
+            preferred_coding_lang: String::new(),
             auto_paste: true,
             overlay_enabled: true,
             pet_size: 76,
@@ -185,6 +248,27 @@ impl AppSettings {
         if !ALLOWED_HOTKEYS.contains(&self.hotkey.as_str()) {
             self.hotkey = DEFAULT_HOTKEY.to_string();
         }
+        let mut used = vec![self.hotkey.clone()];
+        for slot in [
+            &mut self.raw_hotkey,
+            &mut self.toggle_lang_hotkey,
+            &mut self.cycle_lang_hotkey,
+            &mut self.mode_dictate_hotkey,
+            &mut self.mode_action_hotkey,
+            &mut self.mode_control_hotkey,
+        ] {
+            let trimmed = slot.trim();
+            if trimmed.is_empty()
+                || !ALLOWED_HOTKEYS.contains(&trimmed)
+                || used.iter().any(|existing| existing == trimmed)
+            {
+                slot.clear();
+            } else {
+                *slot = trimmed.to_string();
+                used.push(slot.clone());
+            }
+        }
+        self.preferred_coding_lang = self.preferred_coding_lang.trim().chars().take(48).collect();
         self.dictionary = self
             .dictionary
             .into_iter()
@@ -319,5 +403,21 @@ mod tests {
         assert_eq!(clean.groq_fallback_model, DEFAULT_GROQ_FALLBACK_MODEL);
         assert_eq!(clean.hotkey, DEFAULT_HOTKEY);
         assert_eq!(clean.dictionary, vec!["Decibeat", "Hinglish"]);
+    }
+
+    #[test]
+    fn sanitize_dedupes_optional_hotkeys() {
+        let dirty = AppSettings {
+            hotkey: "F8".to_string(),
+            raw_hotkey: "F8".to_string(),
+            toggle_lang_hotkey: "Ctrl+Alt+L".to_string(),
+            cycle_lang_hotkey: "Ctrl+Alt+L".to_string(),
+            ..AppSettings::default()
+        };
+        let clean = dirty.sanitize();
+        assert_eq!(clean.hotkey, "F8");
+        assert!(clean.raw_hotkey.is_empty());
+        assert_eq!(clean.toggle_lang_hotkey, "Ctrl+Alt+L");
+        assert!(clean.cycle_lang_hotkey.is_empty());
     }
 }

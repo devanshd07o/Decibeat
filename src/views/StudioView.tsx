@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef, useState } from "react";
 import { AcousticStage } from "../components/AcousticStage";
 import { CodeIcon, MailIcon, MessageIcon, SearchIcon } from "../components/Icons";
 import { Slogan } from "../components/Slogan";
@@ -7,6 +7,7 @@ import { TimelineRow } from "../components/TimelineRow";
 import type {
   AppSettings,
   AppStyleProfile,
+  Capabilities,
   DictationPhase,
   DictationStatus,
   HistoryEntry,
@@ -39,6 +40,7 @@ function toneShortName(name: string): string {
 export function StudioView({
   phase,
   anyReady,
+  capabilities,
   recordSeconds,
   status,
   settings,
@@ -59,6 +61,7 @@ export function StudioView({
 }: {
   phase: DictationPhase;
   anyReady: boolean;
+  capabilities: Capabilities;
   recordSeconds: number;
   status: DictationStatus | null;
   settings: AppSettings | null;
@@ -88,15 +91,24 @@ export function StudioView({
       const offsetDays = 6 - idx;
       const dayStart = startToday - offsetDays * 86_400_000;
       const dayEnd = dayStart + 86_400_000;
-      const label = DAY_LETTERS[new Date(dayStart).getDay()] ?? "";
-      return { dayStart, dayEnd, label, words: 0, isToday: offsetDays === 0 };
+      const d = new Date(dayStart);
+      const epochDay = Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000);
+      const label = DAY_LETTERS[d.getDay()] ?? "";
+      return { dayStart, dayEnd, epochDay, label, words: 0, isToday: offsetDays === 0 };
     });
-    for (const h of workspace.history) {
-      if (h.dismissed) continue;
+    const ledger = workspace.dailyWords;
+    if (ledger && Object.keys(ledger).length > 0) {
       for (const b of buckets) {
-        if (h.timestampMs >= b.dayStart && h.timestampMs < b.dayEnd) {
-          b.words += countWords(h.refinedText);
-          break;
+        b.words = ledger[String(b.epochDay)] ?? 0;
+      }
+    } else {
+      for (const h of workspace.history) {
+        if (h.dismissed) continue;
+        for (const b of buckets) {
+          if (h.timestampMs >= b.dayStart && h.timestampMs < b.dayEnd) {
+            b.words += countWords(h.refinedText);
+            break;
+          }
         }
       }
     }
@@ -105,10 +117,18 @@ export function StudioView({
     return { buckets, maxWords, totalWeekWords };
   }, [workspace.history]);
 
+  const notesRef = useRef<HTMLDivElement>(null);
+  const [showTop, setShowTop] = useState(false);
+
   const recentNotes = useMemo(
-    () => workspace.history.filter((h) => !h.dismissed).slice(0, 5),
+    () => workspace.history.filter((h) => !h.dismissed),
     [workspace.history],
   );
+
+  const scrollToTop = () => {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    notesRef.current?.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
+  };
 
   const openHistory = () => { onSearchJump(""); onOpenView("archive"); };
   const primaryStyles = workspace.styles.slice(0, 3);
@@ -138,9 +158,20 @@ export function StudioView({
 
         <div className="recent-head">
           <h2>Recent dictations</h2>
-          <button className="btn-link" onClick={openHistory}>View all →</button>
+          <div className="actions-inline">
+            {showTop && (
+              <button type="button" className="btn-back-top" onClick={scrollToTop}>
+                ↑ Top
+              </button>
+            )}
+            <button className="btn-link" onClick={openHistory}>View all →</button>
+          </div>
         </div>
-        <div className="notes-stack">
+        <div
+          ref={notesRef}
+          className="notes-stack"
+          onScroll={(e) => setShowTop(e.currentTarget.scrollTop > 120)}
+        >
           {recentNotes.length === 0 ? (
             <div className="glass-card empty-card">
               <p className="empty-title">No dictations yet</p>
@@ -169,6 +200,9 @@ export function StudioView({
       <aside className="command-deck" aria-label="Voice typing">
         <AcousticStage
           phase={phase}
+          mode={settings?.activeMode ?? "dictate"}
+          actionModeReady={capabilities.actionModeReady}
+          computerUseReady={capabilities.computerUseReady}
           audioLevel={status?.audioLevel ?? 0}
           recordSeconds={recordSeconds}
           hotkey={settings?.hotkey ?? "Ctrl+Shift+Space"}
@@ -178,6 +212,7 @@ export function StudioView({
           onToggleDictation={onToggleDictation}
           onCancelDictation={onCancelDictation}
           onSelectLanguage={(mode) => onPersistSettings({ languageMode: mode })}
+          onSelectMode={(mode) => onPersistSettings({ activeMode: mode })}
         />
 
         <div className="rhythm-card">
@@ -235,8 +270,8 @@ export function StudioView({
           </div>
         )}
         {workspace.pets && <PetClub progress={workspace.pets} history={workspace.history} onChange={onPets}
-          enabled={!!settings?.overlayEnabled && settings.handleStyle === "bump" && settings.handleEdge === "top" && !!settings.petSize}
-          onEnable={() => onPersistSettings({ overlayEnabled: true, handleStyle: "bump", handleEdge: "top", petSize: settings?.petSize || 76 })} />}
+          enabled={!!settings?.overlayEnabled && settings.handleStyle === "bump" && !!settings.petSize}
+          onEnable={() => onPersistSettings({ overlayEnabled: true, handleStyle: "bump", petSize: settings?.petSize || 76 })} />}
       </aside>
     </div>
   );

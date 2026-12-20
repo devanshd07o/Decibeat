@@ -1,20 +1,43 @@
-import type { LanguageMode, WorkspaceSnapshot } from "../types";
+import type { Capabilities, LanguageMode, PersonalProfile, WorkspaceSnapshot } from "../types";
 
 export const LANGUAGE_OPTIONS: {
   id: LanguageMode;
   label: string;
   example: string;
 }[] = [
-  { id: "hinglish_roman", label: "Hinglish · Roman", example: "Aaj meeting hai" },
-  { id: "hinglish_devanagari", label: "Hinglish · देव", example: "आज meeting है" },
-  { id: "english", label: "English", example: "Clean international" },
-  { id: "hindi", label: "Hindi", example: "शुद्ध हिन्दी" },
+  { id: "hinglish_roman", label: "Hinglish · Roman", example: "Hindi words in English script" },
+  { id: "hinglish_devanagari", label: "Hinglish · देव", example: "Devanagari Hindi with English terms" },
+  { id: "english", label: "English", example: "Clean English output" },
+  { id: "hindi", label: "Hindi", example: "Devanagari Hindi output" },
 ];
+
+export const EMPTY_PROFILE: PersonalProfile = {
+  shareWithAi: false,
+  fullName: "",
+  role: "",
+  company: "",
+  email: "",
+  phone: "",
+  website: "",
+  linkedin: "",
+  github: "",
+  extraNote: "",
+};
+
+export const EMPTY_CAPABILITIES: Capabilities = {
+  configuredProviderCount: 0,
+  hasLlm: false,
+  hasSpeech: false,
+  actionModeReady: false,
+  computerUseReady: false,
+  noteAiReady: false,
+};
 
 export const EMPTY_WORKSPACE: WorkspaceSnapshot = {
   history: [],
   snippets: [],
   styles: [],
+  profile: EMPTY_PROFILE,
   stats: {
     totalWords: 0,
     totalSessions: 0,

@@ -4,6 +4,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder};
 pub mod audio;
 pub mod autostart;
 mod companion;
+pub mod computer_use;
 pub mod controller;
 mod ipc;
 pub mod models;
@@ -50,7 +51,8 @@ fn show_dashboard(app: &AppHandle, section: &str) -> Result<(), String> {
 
     let mut builder = WebviewWindowBuilder::from_config(app, &window_config)
         .map_err(|err| format!("Failed to prepare main window builder: {err}"))?;
-    builder = builder.initialization_script(format!("window.__decibeatView = '{section}'"));
+    let section_json = serde_json::to_string(section).unwrap_or_else(|_| "\"studio\"".to_string());
+    builder = builder.initialization_script(format!("window.__decibeatView = {section_json}"));
     let window = builder
         .build()
         .map_err(|err| format!("Failed to create main window: {err}"))?;
@@ -82,7 +84,14 @@ pub fn run() {
 
                 let state = handle.state::<controller::AppState>();
                 let cfg = state.get_settings();
+                let caps = state.compute_capabilities();
                 overlay::set_pet_size(cfg.pet_size);
+                overlay::set_switcher_state(
+                    cfg.active_mode,
+                    caps.action_mode_ready,
+                    caps.computer_use_ready,
+                    cfg.language_mode,
+                );
 
                 // Native Win32 3D Liquid-Jelly Edge Bump / Capsule handle (~2 MB RAM, 0 WebView2).
                 let overlay_app = handle.clone();
@@ -109,6 +118,12 @@ pub fn run() {
                             }
                             let _ = overlay_app.emit("decibeat://navigate", section);
                         }
+                        overlay::OverlayAction::SetMode(mode) => {
+                            controller::set_voice_mode(&overlay_app, mode);
+                        }
+                        overlay::OverlayAction::CycleLanguage => {
+                            controller::cycle_language_mode(&overlay_app);
+                        }
                         overlay::OverlayAction::Moved(x, y) => {
                             overlay_app
                                 .state::<controller::AppState>()
@@ -124,11 +139,45 @@ pub fn run() {
                     eprintln!("[decibeat] {err}");
                 }
 
-                // Native global hotkey listener thread.
+                // Native global hotkey listener thread (refined, raw, language, mode switch).
                 let hotkey_app = handle.clone();
-                if let Err(err) = win32_ops::spawn_hotkey_listener(cfg.hotkey, move || {
-                    controller::toggle_dictation(&hotkey_app);
-                }) {
+                let bindings = win32_ops::HotkeyBindings {
+                    refined: cfg.hotkey.clone(),
+                    raw: cfg.raw_hotkey.clone(),
+                    toggle_lang: cfg.toggle_lang_hotkey.clone(),
+                    cycle_lang: cfg.cycle_lang_hotkey.clone(),
+                    mode_dictate: cfg.mode_dictate_hotkey.clone(),
+                    mode_action: cfg.mode_action_hotkey.clone(),
+                    mode_control: cfg.mode_control_hotkey.clone(),
+                };
+                if let Err(err) =
+                    win32_ops::spawn_hotkey_listener(bindings, move |action| match action {
+                        win32_ops::HotkeyAction::DictateRefined => {
+                            controller::toggle_dictation_mode(&hotkey_app, false);
+                        }
+                        win32_ops::HotkeyAction::DictateRaw => {
+                            controller::toggle_dictation_mode(&hotkey_app, true);
+                        }
+                        win32_ops::HotkeyAction::ToggleEnglishHinglish => {
+                            controller::toggle_english_hinglish(&hotkey_app);
+                        }
+                        win32_ops::HotkeyAction::CycleLanguage => {
+                            controller::cycle_language_mode(&hotkey_app);
+                        }
+                        win32_ops::HotkeyAction::ModeDictate => {
+                            controller::set_voice_mode(&hotkey_app, settings::VoiceMode::Dictate);
+                        }
+                        win32_ops::HotkeyAction::ModeAction => {
+                            controller::set_voice_mode(&hotkey_app, settings::VoiceMode::Action);
+                        }
+                        win32_ops::HotkeyAction::ModeControl => {
+                            controller::set_voice_mode(
+                                &hotkey_app,
+                                settings::VoiceMode::ComputerUse,
+                            );
+                        }
+                    })
+                {
                     eprintln!("[decibeat] {err}");
                 }
 
@@ -149,6 +198,9 @@ pub fn run() {
             ipc::save_api_keys,
             ipc::test_api_connection,
             ipc::clear_api_keys,
+            ipc::save_profile,
+            ipc::confirm_control_plan,
+            ipc::cancel_control_plan,
             ipc::toggle_dictation,
             ipc::cancel_dictation,
             ipc::retry_last_dictation,

@@ -9,6 +9,28 @@ pub struct TargetWindow {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    DictateRefined,
+    DictateRaw,
+    ToggleEnglishHinglish,
+    CycleLanguage,
+    ModeDictate,
+    ModeAction,
+    ModeControl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyBindings {
+    pub refined: String,
+    pub raw: String,
+    pub toggle_lang: String,
+    pub cycle_lang: String,
+    pub mode_dictate: String,
+    pub mode_action: String,
+    pub mode_control: String,
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ptr;
@@ -17,7 +39,9 @@ mod platform {
     use std::time::Duration;
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND};
+    use windows::Win32::Foundation::{
+        GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND,
+    };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
         OpenClipboard, SetClipboardData,
@@ -29,17 +53,25 @@ mod platform {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_0,
         INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-        VIRTUAL_KEY, VK_CONTROL, VK_F8, VK_F9, VK_V,
+        VIRTUAL_KEY, VK_CONTROL, VK_F10, VK_F8, VK_F9, VK_V,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-        PostMessageW, PostThreadMessageW, SetForegroundWindow, MSG, WM_APP, WM_HOTKEY, WM_QUIT,
+        FindWindowW, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, PostMessageW, PostThreadMessageW,
+        SetForegroundWindow, MSG, WM_APP, WM_HOTKEY, WM_QUIT,
     };
 
-    use super::TargetWindow;
+    use super::{HotkeyAction, HotkeyBindings, TargetWindow};
 
     const CF_UNICODETEXT: u32 = 13;
-    const HOTKEY_ID: i32 = 1;
+    const HOTKEY_ID_REFINED: i32 = 1;
+    const HOTKEY_ID_RAW: i32 = 2;
+    const HOTKEY_ID_TOGGLE_LANG: i32 = 3;
+    const HOTKEY_ID_CYCLE_LANG: i32 = 4;
+    const HOTKEY_ID_MODE_DICTATE: i32 = 5;
+    const HOTKEY_ID_MODE_ACTION: i32 = 6;
+    const HOTKEY_ID_MODE_CONTROL: i32 = 7;
+    const VK_OEM_MINUS_CODE: u32 = 0xBD;
     const WM_REBIND_HOTKEY: u32 = WM_APP + 11;
     pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 23;
     const SINGLE_INSTANCE_MUTEX: &str = "Local\\DecibeatSingleInstanceMutex\0";
@@ -88,6 +120,30 @@ mod platform {
 
     static HOTKEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
+    pub fn is_external_window(raw_hwnd: isize) -> bool {
+        if raw_hwnd == 0 {
+            return false;
+        }
+        let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+        if cls_len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Shell_TrayWnd" | "Progman" | "WorkerW" | "NotifyIconOverflowWindow"
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn capture_foreground_window() -> Option<TargetWindow> {
         // SAFETY: Win32 query only, no memory mutation.
         let hwnd = unsafe { GetForegroundWindow() };
@@ -106,6 +162,10 @@ mod platform {
             hwnd: hwnd.0 as isize,
             title,
         })
+    }
+
+    pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+        write_clipboard_utf16(&text.encode_utf16().collect::<Vec<_>>())
     }
 
     fn read_clipboard_utf16() -> Option<Vec<u16>> {
@@ -162,12 +222,16 @@ mod platform {
                     .map_err(|err| format!("Failed to allocate clipboard memory: {err}"))?;
                 let dest = GlobalLock(hmem) as *mut u16;
                 if dest.is_null() {
+                    let _ = GlobalFree(Some(hmem));
                     return Err("Failed to lock clipboard memory".to_string());
                 }
                 ptr::copy_nonoverlapping(with_null.as_ptr(), dest, with_null.len());
                 let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)))
-                    .map_err(|err| format!("Failed to set clipboard Unicode text: {err}"))?;
+                // On success Windows owns hmem; on failure free it to avoid leaking.
+                if let Err(err) = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))) {
+                    let _ = GlobalFree(Some(hmem));
+                    return Err(format!("Failed to set clipboard Unicode text: {err}"));
+                }
                 Ok(())
             })();
             let _ = CloseClipboard();
@@ -276,12 +340,18 @@ mod platform {
             Err("Destination changed.".into())
         };
         if let Some(prev) = previous {
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(320));
+            if sent.is_err() {
                 if unsafe { GetClipboardSequenceNumber() } == seq {
                     let _ = write_clipboard_utf16(&prev);
                 }
-            });
+            } else {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(650));
+                    if unsafe { GetClipboardSequenceNumber() } == seq {
+                        let _ = write_clipboard_utf16(&prev);
+                    }
+                });
+            }
         }
         sent?;
         if before == Some(false) {
@@ -304,36 +374,60 @@ mod platform {
             "Ctrl+Alt+Space" => Ok((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x20)),
             "Ctrl+Alt+D" => Ok((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'D'))),
             "Alt+D" => Ok((MOD_ALT | MOD_NOREPEAT, u32::from(b'D'))),
+            "Ctrl+Alt+R" => Ok((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'R'))),
+            "Ctrl+Alt+L" => Ok((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'L'))),
+            "Ctrl+Alt+G" => Ok((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'G'))),
+            "Ctrl+Shift+R" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'R'))),
+            "Ctrl+Shift+L" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'L'))),
+            "Ctrl+Shift+E" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'E'))),
+            "Ctrl+Shift+1" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'1'))),
+            "Ctrl+Shift+2" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'2'))),
+            "Ctrl+Shift+3" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'3'))),
+            "Ctrl+Shift+4" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(b'4'))),
+            "Ctrl+Shift+-" => Ok((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_OEM_MINUS_CODE)),
             "F8" => Ok((MOD_NOREPEAT, u32::from(VK_F8.0))),
             "F9" => Ok((MOD_NOREPEAT, u32::from(VK_F9.0))),
+            "F10" => Ok((MOD_NOREPEAT, u32::from(VK_F10.0))),
             other => Err(format!("Unsupported hotkey preset: {other}")),
         }
     }
 
-    pub fn spawn_hotkey_listener<F>(initial_hotkey: String, on_trigger: F) -> Result<(), String>
+    pub fn spawn_hotkey_listener<F>(initial: HotkeyBindings, on_trigger: F) -> Result<(), String>
     where
-        F: Fn() + Send + 'static,
+        F: Fn(HotkeyAction) + Send + 'static,
     {
         thread::Builder::new()
             .name("decibeat-hotkey".to_string())
             .spawn(move || {
-                // Ensure message queue exists & record Win32 thread ID.
                 let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
                 HOTKEY_THREAD_ID.store(tid, Ordering::SeqCst);
 
-                let register = |spec: &str| {
-                    let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
-                    match parse_hotkey(spec) {
+                let register_one = |id: i32, spec: &str| {
+                    let _ = unsafe { UnregisterHotKey(None, id) };
+                    let trimmed = spec.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    match parse_hotkey(trimmed) {
                         Ok((mods, vk)) => {
-                            if let Err(err) = unsafe { RegisterHotKey(None, HOTKEY_ID, mods, vk) } {
-                                eprintln!("[decibeat] Failed to register hotkey {spec}: {err}");
+                            if let Err(err) = unsafe { RegisterHotKey(None, id, mods, vk) } {
+                                eprintln!("[decibeat] Failed to register hotkey {trimmed}: {err}");
                             }
                         }
                         Err(err) => eprintln!("[decibeat] {err}"),
                     }
                 };
+                let register_all = |b: &HotkeyBindings| {
+                    register_one(HOTKEY_ID_REFINED, &b.refined);
+                    register_one(HOTKEY_ID_RAW, &b.raw);
+                    register_one(HOTKEY_ID_TOGGLE_LANG, &b.toggle_lang);
+                    register_one(HOTKEY_ID_CYCLE_LANG, &b.cycle_lang);
+                    register_one(HOTKEY_ID_MODE_DICTATE, &b.mode_dictate);
+                    register_one(HOTKEY_ID_MODE_ACTION, &b.mode_action);
+                    register_one(HOTKEY_ID_MODE_CONTROL, &b.mode_control);
+                };
 
-                register(&initial_hotkey);
+                register_all(&initial);
 
                 let mut msg = MSG::default();
                 loop {
@@ -341,29 +435,50 @@ mod platform {
                     if ret.0 <= 0 {
                         break;
                     }
-                    if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID as usize {
-                        on_trigger();
+                    if msg.message == WM_HOTKEY {
+                        match msg.wParam.0 as i32 {
+                            HOTKEY_ID_REFINED => on_trigger(HotkeyAction::DictateRefined),
+                            HOTKEY_ID_RAW => on_trigger(HotkeyAction::DictateRaw),
+                            HOTKEY_ID_TOGGLE_LANG => {
+                                on_trigger(HotkeyAction::ToggleEnglishHinglish)
+                            }
+                            HOTKEY_ID_CYCLE_LANG => on_trigger(HotkeyAction::CycleLanguage),
+                            HOTKEY_ID_MODE_DICTATE => on_trigger(HotkeyAction::ModeDictate),
+                            HOTKEY_ID_MODE_ACTION => on_trigger(HotkeyAction::ModeAction),
+                            HOTKEY_ID_MODE_CONTROL => on_trigger(HotkeyAction::ModeControl),
+                            _ => {}
+                        }
                     } else if msg.message == WM_REBIND_HOTKEY {
-                        let ptr = msg.lParam.0 as *mut String;
+                        let ptr = msg.lParam.0 as *mut HotkeyBindings;
                         if !ptr.is_null() {
-                            let spec = unsafe { Box::from_raw(ptr) };
-                            register(&spec);
+                            let bindings = unsafe { Box::from_raw(ptr) };
+                            register_all(&bindings);
                         }
                     }
                 }
 
-                let _ = unsafe { UnregisterHotKey(None, HOTKEY_ID) };
+                for id in [
+                    HOTKEY_ID_REFINED,
+                    HOTKEY_ID_RAW,
+                    HOTKEY_ID_TOGGLE_LANG,
+                    HOTKEY_ID_CYCLE_LANG,
+                    HOTKEY_ID_MODE_DICTATE,
+                    HOTKEY_ID_MODE_ACTION,
+                    HOTKEY_ID_MODE_CONTROL,
+                ] {
+                    let _ = unsafe { UnregisterHotKey(None, id) };
+                }
             })
             .map_err(|err| format!("Failed to spawn hotkey listener thread: {err}"))?;
         Ok(())
     }
 
-    pub fn rebind_hotkey(spec: &str) {
+    pub fn rebind_hotkeys(bindings: HotkeyBindings) {
         let tid = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
         if tid == 0 {
             return;
         }
-        let boxed = Box::into_raw(Box::new(spec.to_string()));
+        let boxed = Box::into_raw(Box::new(bindings));
         unsafe {
             if PostThreadMessageW(
                 tid,
@@ -395,24 +510,32 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::TargetWindow;
+    use super::{HotkeyAction, HotkeyBindings, TargetWindow};
 
     pub fn capture_foreground_window() -> Option<TargetWindow> {
         None
+    }
+
+    pub fn is_external_window(_raw_hwnd: isize) -> bool {
+        false
+    }
+
+    pub fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
+        Err("Clipboard copy is currently implemented on Windows only".to_string())
     }
 
     pub fn inject_text(_text: &str, _target: Option<&TargetWindow>) -> Result<bool, String> {
         Err("Native text injection is currently implemented on Windows only".to_string())
     }
 
-    pub fn spawn_hotkey_listener<F>(_initial_hotkey: String, _on_trigger: F) -> Result<(), String>
+    pub fn spawn_hotkey_listener<F>(_initial: HotkeyBindings, _on_trigger: F) -> Result<(), String>
     where
-        F: Fn() + Send + 'static,
+        F: Fn(HotkeyAction) + Send + 'static,
     {
         Ok(())
     }
 
-    pub fn rebind_hotkey(_spec: &str) {}
+    pub fn rebind_hotkeys(_bindings: HotkeyBindings) {}
 
     pub fn stop_hotkey_listener() {}
 }
@@ -421,19 +544,27 @@ pub fn capture_foreground_window() -> Option<TargetWindow> {
     platform::capture_foreground_window()
 }
 
+pub fn is_external_window(raw_hwnd: isize) -> bool {
+    platform::is_external_window(raw_hwnd)
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    platform::copy_text_to_clipboard(text)
+}
+
 pub fn inject_text(text: &str, target: Option<&TargetWindow>) -> Result<bool, String> {
     platform::inject_text(text, target)
 }
 
-pub fn spawn_hotkey_listener<F>(initial_hotkey: String, on_trigger: F) -> Result<(), String>
+pub fn spawn_hotkey_listener<F>(initial: HotkeyBindings, on_trigger: F) -> Result<(), String>
 where
-    F: Fn() + Send + 'static,
+    F: Fn(HotkeyAction) + Send + 'static,
 {
-    platform::spawn_hotkey_listener(initial_hotkey, on_trigger)
+    platform::spawn_hotkey_listener(initial, on_trigger)
 }
 
-pub fn rebind_hotkey(spec: &str) {
-    platform::rebind_hotkey(spec);
+pub fn rebind_hotkeys(bindings: HotkeyBindings) {
+    platform::rebind_hotkeys(bindings);
 }
 
 pub fn stop_hotkey_listener() {

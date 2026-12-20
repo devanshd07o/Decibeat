@@ -4,7 +4,7 @@
 //! - App context style profiles (automatic tone/format matching by active window title)
 //! - Real derived usage stats (zero fabricated metrics)
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_HISTORY_ITEMS: usize = 500;
+const MAX_CONTROL_LOG: usize = 50;
 const MAX_SNIPPETS: usize = 100;
 const MAX_STYLES: usize = 24;
 
@@ -63,6 +64,142 @@ pub struct UsageStats {
     pub streak_days: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersonalProfile {
+    pub share_with_ai: bool,
+    pub full_name: String,
+    pub role: String,
+    pub company: String,
+    pub email: String,
+    pub phone: String,
+    pub website: String,
+    pub linkedin: String,
+    pub github: String,
+    pub extra_note: String,
+}
+
+impl PersonalProfile {
+    pub fn sanitize(mut self) -> Self {
+        let cap = |s: String, max: usize| s.trim().chars().take(max).collect::<String>();
+        self.full_name = cap(self.full_name, 100);
+        self.role = cap(self.role, 100);
+        self.company = cap(self.company, 100);
+        self.email = cap(self.email, 140);
+        self.phone = cap(self.phone, 40);
+        self.website = cap(self.website, 200);
+        self.linkedin = cap(self.linkedin, 200);
+        self.github = cap(self.github, 200);
+        self.extra_note = cap(self.extra_note, 400);
+        self
+    }
+
+    /// Returns only the minimal relevant subset of saved profile fields when opt-in is enabled.
+    /// Never returns unrelated workspace entries or dictation history.
+    pub fn minimal_context_for(&self, instruction: &str) -> Option<String> {
+        if !self.share_with_ai {
+            return None;
+        }
+        let lower = instruction.to_lowercase();
+        let wants_any_contact = [
+            "email",
+            "mail",
+            "letter",
+            "cover",
+            "resume",
+            "cv",
+            "bio",
+            "intro",
+            "introduce",
+            "contact",
+            "signature",
+            "sign off",
+            "sign-off",
+            "reach out",
+            "outreach",
+            "dm",
+            "message",
+            "apply",
+            "application",
+            "profile",
+            "about me",
+            "social",
+            "link",
+            "portfolio",
+            "connect",
+            "pitch",
+            "detail",
+            "naam",
+            "mera",
+            "apna",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+
+        let mut lines = Vec::new();
+        let mut add = |label: &str, val: &str| {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("- {label}: {trimmed}"));
+            }
+        };
+
+        let mentions = |kws: &[&str]| kws.iter().any(|k| lower.contains(k));
+        if wants_any_contact || mentions(&["name", "i am", "i'm", "myself", "my "]) {
+            add("Name", &self.full_name);
+        }
+        if wants_any_contact || mentions(&["role", "title", "job", "position", "work"]) {
+            add("Role", &self.role);
+        }
+        if wants_any_contact || mentions(&["company", "org", "team", "workplace"]) {
+            add("Company", &self.company);
+        }
+        if wants_any_contact || mentions(&["email", "mail", "contact"]) {
+            add("Email", &self.email);
+        }
+        if wants_any_contact || mentions(&["phone", "number", "call", "whatsapp", "mobile"]) {
+            add("Phone", &self.phone);
+        }
+        if wants_any_contact || mentions(&["website", "site", "portfolio", "web", "url", "link"]) {
+            add("Website", &self.website);
+        }
+        if wants_any_contact || mentions(&["linkedin", "profile", "social", "link"]) {
+            add("LinkedIn", &self.linkedin);
+        }
+        if wants_any_contact || mentions(&["github", "repo", "code", "social", "link"]) {
+            add("GitHub", &self.github);
+        }
+        if wants_any_contact && !self.extra_note.trim().is_empty() {
+            add("Note", &self.extra_note);
+        }
+
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UsageLedger {
+    pub total_words: u64,
+    pub total_sessions: u64,
+    pub total_latency_ms: u64,
+    /// Words recorded per local epoch day (`pets::local_day`), kept independently of history.
+    pub daily_words: BTreeMap<i32, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlAuditEntry {
+    pub timestamp_ms: u64,
+    pub summary: String,
+    pub executed_steps: usize,
+    pub ok: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkspaceData {
@@ -71,6 +208,9 @@ pub struct WorkspaceData {
     pub history: VecDeque<HistoryEntry>,
     pub snippets: Vec<SnippetRule>,
     pub styles: Vec<AppStyleProfile>,
+    pub profile: PersonalProfile,
+    pub ledger: UsageLedger,
+    pub control_log: VecDeque<ControlAuditEntry>,
 }
 
 impl Default for WorkspaceData {
@@ -81,7 +221,59 @@ impl Default for WorkspaceData {
             history: VecDeque::with_capacity(64),
             snippets: Vec::new(),
             styles: default_styles(),
+            profile: PersonalProfile::default(),
+            ledger: UsageLedger::default(),
+            control_log: VecDeque::with_capacity(16),
         }
+    }
+}
+
+impl WorkspaceData {
+    /// One-time migration seeding persistent word/session counters from existing history
+    /// so clearing dictations never zeroes stats or breaks XP/Pet tracking.
+    pub fn seed_ledger_if_empty(&mut self) {
+        if self.ledger.total_sessions > 0 || !self.ledger.daily_words.is_empty() {
+            return;
+        }
+        for entry in self.history.iter().filter(|h| !h.dismissed) {
+            let words = entry.refined_text.split_whitespace().count() as u64;
+            let day = crate::pets::local_day(entry.timestamp_ms);
+            self.ledger.total_sessions = self.ledger.total_sessions.saturating_add(1);
+            self.ledger.total_words = self.ledger.total_words.saturating_add(words);
+            self.ledger.total_latency_ms = self
+                .ledger
+                .total_latency_ms
+                .saturating_add(entry.latency_ms);
+            *self.ledger.daily_words.entry(day).or_insert(0) += words;
+        }
+    }
+
+    pub fn record_ledger(&mut self, timestamp_ms: u64, words: u64, latency_ms: u64) {
+        let day = crate::pets::local_day(timestamp_ms);
+        self.ledger.total_sessions = self.ledger.total_sessions.saturating_add(1);
+        self.ledger.total_words = self.ledger.total_words.saturating_add(words);
+        self.ledger.total_latency_ms = self.ledger.total_latency_ms.saturating_add(latency_ms);
+        *self.ledger.daily_words.entry(day).or_insert(0) += words;
+        let cutoff = day - 60;
+        self.ledger.daily_words.retain(|&d, _| d >= cutoff);
+    }
+
+    pub fn record_control_audit(
+        &mut self,
+        timestamp_ms: u64,
+        summary: &str,
+        executed_steps: usize,
+        ok: bool,
+    ) {
+        if self.control_log.len() >= MAX_CONTROL_LOG {
+            self.control_log.pop_back();
+        }
+        self.control_log.push_front(ControlAuditEntry {
+            timestamp_ms,
+            summary: summary.chars().take(120).collect(),
+            executed_steps,
+            ok,
+        });
     }
 }
 
@@ -173,27 +365,191 @@ pub fn save_workspace(data: &WorkspaceData) -> Result<(), String> {
     Ok(())
 }
 
-/// Applies deterministic voice snippet replacements before pasting.
-/// Exact case-insensitive match replaces the entire output; otherwise whole-phrase replacements run.
-pub fn apply_snippets(text: &str, snippets: &[SnippetRule]) -> String {
-    let mut out = text.to_string();
-    let trimmed_lower = out.trim().to_ascii_lowercase();
+/// Checks if the entire utterance is a saved slash command (e.g. "/linkedin" or "slash linkedin")
+/// so Rust can expand it instantly offline with zero AI API calls.
+pub fn try_exact_local_slash(raw: &str, snippets: &[SnippetRule]) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?', ','])
+        .trim()
+        .to_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let normalized = if let Some(rest) = cleaned.strip_prefix("slash ") {
+        format!("/{}", rest.trim())
+    } else {
+        cleaned.clone()
+    };
+    if !normalized.starts_with('/') {
+        return None;
+    }
+    let token = normalized.trim_start_matches('/').trim();
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
     for rule in snippets {
-        let trig = rule.trigger.trim();
-        if trig.is_empty() || rule.expansion.is_empty() {
-            continue;
+        let trig = rule.trigger.trim().to_lowercase();
+        if trig == normalized && !rule.expansion.is_empty() {
+            return Some(rule.expansion.clone());
         }
-        let trig_lower = trig.to_ascii_lowercase();
-        let trimmed_clean = trimmed_lower.trim_end_matches(['.', '!', '?', ',']);
-        if trimmed_clean == trig_lower {
-            return rule.expansion.clone();
-        }
-        // Safe case-insensitive literal substring replace preserving non-ASCII UTF-8 safely
-        if let Some(pos) = out.to_ascii_lowercase().find(&trig_lower) {
-            if out.is_char_boundary(pos) && out.is_char_boundary(pos + trig.len()) {
-                out.replace_range(pos..pos + trig.len(), &rule.expansion);
+    }
+    Some(format!("[{}]", token.to_ascii_uppercase()))
+}
+
+/// Expands saved `/command` triggers deterministically and optionally converts unknown standalone
+/// `/command` tokens into clean `[COMMAND]` placeholders without touching URLs, paths, or ratios.
+pub fn resolve_slash_commands(text: &str, snippets: &[SnippetRule]) -> String {
+    resolve_slash_inner(text, snippets, true)
+}
+
+/// Expands only saved `/command` triggers inside AI-generated output so code, comments, and paths
+/// never get rewritten into `[PLACEHOLDER]` tokens.
+pub fn resolve_known_slash_commands(text: &str, snippets: &[SnippetRule]) -> String {
+    resolve_slash_inner(text, snippets, false)
+}
+
+fn resolve_slash_inner(
+    text: &str,
+    snippets: &[SnippetRule],
+    unknown_to_placeholder: bool,
+) -> String {
+    let slash_rules: Vec<(String, &str)> = snippets
+        .iter()
+        .filter_map(|r| {
+            let trig = r.trigger.trim();
+            if trig.starts_with('/') && trig.len() > 1 && !r.expansion.is_empty() {
+                Some((trig[1..].to_ascii_lowercase(), r.expansion.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' {
+            let prev_ok = i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], '(' | '[' | '{' | '"' | '\'' | ',');
+            if prev_ok {
+                let start = i + 1;
+                if start < chars.len() && chars[start].is_ascii_alphabetic() {
+                    let mut end = start + 1;
+                    while end < chars.len()
+                        && (chars[end].is_ascii_alphanumeric()
+                            || chars[end] == '_'
+                            || chars[end] == '-')
+                    {
+                        end += 1;
+                    }
+                    let len = end - start;
+                    let after_ok = end == chars.len()
+                        || chars[end].is_whitespace()
+                        || matches!(
+                            chars[end],
+                            '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '"' | '\''
+                        );
+                    if (2..=32).contains(&len) && after_ok {
+                        let cmd: String = chars[start..end].iter().collect();
+                        let lower = cmd.to_ascii_lowercase();
+                        if let Some((_, expansion)) =
+                            slash_rules.iter().find(|(name, _)| *name == lower)
+                        {
+                            out.push_str(expansion);
+                            i = end;
+                            continue;
+                        } else if unknown_to_placeholder {
+                            out.push('[');
+                            out.push_str(&cmd.to_ascii_uppercase());
+                            out.push(']');
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
             }
         }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Applies deterministic voice snippet replacements before pasting.
+/// Exact case-insensitive match replaces the entire output; otherwise all whole-phrase matches run,
+/// followed by deterministic `/command` resolution.
+pub fn apply_snippets(text: &str, snippets: &[SnippetRule]) -> String {
+    if let Some(local) = try_exact_local_slash(text, snippets) {
+        return local;
+    }
+    let mut out = text.to_string();
+    let trimmed_clean = out
+        .trim()
+        .trim_end_matches(['.', '!', '?', ','])
+        .to_lowercase();
+    for rule in snippets {
+        let trig = rule.trigger.trim();
+        if trig.is_empty() || trig.starts_with('/') || rule.expansion.is_empty() {
+            continue;
+        }
+        if trimmed_clean == trig.to_lowercase() {
+            return rule.expansion.clone();
+        }
+        out = replace_whole_phrase_ci(&out, trig, &rule.expansion);
+    }
+    resolve_slash_commands(&out, snippets)
+}
+
+fn replace_whole_phrase_ci(text: &str, trigger: &str, expansion: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let trig_lower: Vec<char> = trigger.chars().flat_map(char::to_lowercase).collect();
+    if trig_lower.is_empty() {
+        return text.to_string();
+    }
+    let check_start = trigger.chars().next().is_some_and(char::is_alphanumeric);
+    let check_end = trigger.chars().last().is_some_and(char::is_alphanumeric);
+
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let boundary_start = !check_start || i == 0 || !chars[i - 1].is_alphanumeric();
+        if boundary_start {
+            let mut j = i;
+            let mut t = 0;
+            let mut matched = true;
+            while t < trig_lower.len() {
+                if j >= chars.len() {
+                    matched = false;
+                    break;
+                }
+                for lc in chars[j].to_lowercase() {
+                    if trig_lower.get(t) != Some(&lc) {
+                        matched = false;
+                        break;
+                    }
+                    t += 1;
+                }
+                if !matched {
+                    break;
+                }
+                j += 1;
+            }
+            let boundary_end = !check_end || j == chars.len() || !chars[j].is_alphanumeric();
+            if matched && t == trig_lower.len() && boundary_end {
+                out.push_str(expansion);
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
@@ -224,6 +580,72 @@ pub fn match_style_for_window<'a>(
     None
 }
 
+pub fn compute_workspace_stats(data: &WorkspaceData) -> UsageStats {
+    let total_sessions = data.ledger.total_sessions;
+    let total_words = data.ledger.total_words;
+    let avg_latency_ms = data
+        .ledger
+        .total_latency_ms
+        .checked_div(total_sessions)
+        .unwrap_or(0);
+    let estimated_minutes_saved = total_words / 40;
+
+    let mut active_days: HashSet<i32> = data
+        .pets
+        .days
+        .iter()
+        .copied()
+        .chain(data.ledger.daily_words.keys().copied())
+        .chain(
+            data.history
+                .iter()
+                .filter(|h| !h.dismissed)
+                .map(|h| crate::pets::local_day(h.timestamp_ms)),
+        )
+        .collect();
+    if active_days.is_empty() {
+        return UsageStats {
+            total_words,
+            total_sessions,
+            avg_latency_ms,
+            estimated_minutes_saved,
+            streak_days: 0,
+        };
+    }
+    let today_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    let today = crate::pets::local_day(today_ms);
+    let mut streak = 0u64;
+    let mut cursor = if active_days.remove(&today) {
+        Some(today - 1)
+    } else if active_days.remove(&(today - 1)) {
+        Some(today - 2)
+    } else {
+        None
+    };
+    if cursor.is_some() {
+        streak = 1;
+    }
+    while let Some(d) = cursor {
+        if active_days.contains(&d) {
+            streak += 1;
+            cursor = d.checked_sub(1);
+        } else {
+            break;
+        }
+    }
+
+    UsageStats {
+        total_words,
+        total_sessions,
+        avg_latency_ms,
+        estimated_minutes_saved,
+        streak_days: streak,
+    }
+}
+
 pub fn compute_stats(history: &VecDeque<HistoryEntry>) -> UsageStats {
     let active: Vec<&HistoryEntry> = history.iter().filter(|h| !h.dismissed).collect();
     let total_sessions = active.len() as u64;
@@ -240,22 +662,21 @@ pub fn compute_stats(history: &VecDeque<HistoryEntry>) -> UsageStats {
     // Conservative typing baseline (40 WPM) vs speaking
     let estimated_minutes_saved = total_words / 40;
 
-    // Distinct active UTC/local-approx days streak ending today or yesterday
-    let day_index = |ts_ms: u64| -> u64 {
-        // IST offset +05:30 keeps day streaks intuitive for Indian users
-        (ts_ms + 19_800_000) / 86_400_000
-    };
-    let active_days: HashSet<u64> = active.iter().map(|h| day_index(h.timestamp_ms)).collect();
+    // Distinct active local-timezone days streak ending today or yesterday
+    let active_days: HashSet<i32> = active
+        .iter()
+        .map(|h| crate::pets::local_day(h.timestamp_ms))
+        .collect();
     let today_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0);
-    let today = day_index(today_ms);
+    let today = crate::pets::local_day(today_ms);
 
     let mut streak = 0u64;
     let mut cursor = if active_days.contains(&today) {
         Some(today)
-    } else if today > 0 && active_days.contains(&(today - 1)) {
+    } else if active_days.contains(&(today - 1)) {
         Some(today - 1)
     } else {
         None
@@ -294,6 +715,62 @@ mod tests {
             apply_snippets("Send it to mera email please", &rules),
             "Send it to dev@decibeat.app please"
         );
+        assert_eq!(
+            apply_snippets("mera email and Mera Email!", &rules),
+            "dev@decibeat.app and dev@decibeat.app!"
+        );
+        let short_rules = vec![SnippetRule {
+            id: 2,
+            trigger: "hi".to_string(),
+            expansion: "hello".to_string(),
+        }];
+        assert_eq!(
+            apply_snippets("This is hi, not hi!", &short_rules),
+            "This is hello, not hello!"
+        );
+        let self_ref = vec![SnippetRule {
+            id: 3,
+            trigger: "sig".to_string(),
+            expansion: "sig-v2".to_string(),
+        }];
+        assert_eq!(apply_snippets("add sig now", &self_ref), "add sig-v2 now");
+        assert_eq!(
+            apply_snippets("नमस्ते mera email भेज दो", &rules),
+            "नमस्ते dev@decibeat.app भेज दो"
+        );
+    }
+
+    #[test]
+    fn ledger_preserves_word_and_streak_stats_after_clearing_history() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut ws = WorkspaceData::default();
+        ws.pets.earn(now, false);
+        ws.record_ledger(now, 42, 1200);
+        ws.history.push_front(HistoryEntry {
+            id: 1,
+            timestamp_ms: now,
+            duration_ms: 4000,
+            latency_ms: 1200,
+            model_used: "test".to_string(),
+            language_label: "EN".to_string(),
+            target_app: "App".to_string(),
+            style_name: String::new(),
+            raw_text: "hello world".to_string(),
+            refined_text: "hello world".to_string(),
+            pasted: true,
+            dismissed: false,
+        });
+        ws.history.clear();
+        let stats = compute_workspace_stats(&ws);
+        assert_eq!(stats.total_words, 42);
+        assert_eq!(stats.total_sessions, 1);
+        assert_eq!(stats.avg_latency_ms, 1200);
+        assert_eq!(stats.streak_days, 1);
+        assert_eq!(ws.pets.xp, 20);
+        assert!(!ws.ledger.daily_words.is_empty());
     }
 
     #[test]
@@ -353,5 +830,53 @@ mod tests {
         assert_eq!(s.total_words, 4);
         assert_eq!(s.avg_latency_ms, 1000);
         assert_eq!(s.streak_days, 1);
+    }
+
+    #[test]
+    fn resolves_local_slash_commands_and_preserves_urls_and_paths() {
+        let rules = vec![SnippetRule {
+            id: 1,
+            trigger: "/linkedin".to_string(),
+            expansion: "https://linkedin.com/in/dev".to_string(),
+        }];
+        assert_eq!(
+            try_exact_local_slash("/linkedin", &rules).as_deref(),
+            Some("https://linkedin.com/in/dev")
+        );
+        assert_eq!(
+            try_exact_local_slash("Slash LinkedIn.", &rules).as_deref(),
+            Some("https://linkedin.com/in/dev")
+        );
+        assert_eq!(
+            try_exact_local_slash("/portfolio", &rules).as_deref(),
+            Some("[PORTFOLIO]")
+        );
+        assert_eq!(try_exact_local_slash("write an email", &rules), None);
+        assert_eq!(
+            resolve_slash_commands(
+                "Profile: /linkedin and /portfolio — see https://github.com/a/b, C:/src/lib.rs, 24/7.",
+                &rules
+            ),
+            "Profile: https://linkedin.com/in/dev and [PORTFOLIO] — see https://github.com/a/b, C:/src/lib.rs, 24/7."
+        );
+    }
+
+    #[test]
+    fn personal_profile_is_strictly_opt_in_and_minimal() {
+        let mut profile = PersonalProfile {
+            share_with_ai: false,
+            full_name: "Devansh".to_string(),
+            linkedin: "https://linkedin.com/in/dev".to_string(),
+            email: "dev@example.com".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(profile.minimal_context_for("Write an email draft"), None);
+        profile.share_with_ai = true;
+        let code_ctx = profile.minimal_context_for("Write the code for fibonacci");
+        assert!(code_ctx.is_none());
+        let email_ctx = profile.minimal_context_for("Write an email draft").unwrap();
+        assert!(email_ctx.contains("Devansh"));
+        assert!(email_ctx.contains("dev@example.com"));
+        assert!(email_ctx.contains("linkedin.com/in/dev"));
     }
 }

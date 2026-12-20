@@ -168,13 +168,12 @@ pub fn catalog() -> Catalog {
     // The packaged snapshot contains only IDs, so a standalone build also works offline.
     let mut models: Catalog =
         serde_json::from_str(include_str!("model_defaults.json")).unwrap_or_default();
-    models.insert(
-        Gemini,
-        settings::ALLOWED_GEMINI_MODELS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-    );
+    let gemini_list = models.entry(Gemini).or_default();
+    for id in settings::ALLOWED_GEMINI_MODELS {
+        if !gemini_list.iter().any(|s| s == id) {
+            gemini_list.push((*id).to_string());
+        }
+    }
     let registry = dirs::home_dir()
         .and_then(|dir| std::fs::read_to_string(dir.join(".gemini/ai_models_registry.json")).ok())
         .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok());
