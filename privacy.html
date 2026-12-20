@@ -37,13 +37,13 @@
   <main class="container">
     <article class="legal-wrap">
       <h1>Privacy Policy</h1>
-      <p class="legal-meta">Effective December 20, 2026</p>
+      <p class="legal-meta">Effective December 21, 2026</p>
       <p>Decibeat is built local-first for Windows 10/11. We do not operate tracking servers, sell user data, or store your API keys outside your own operating system.</p>
 
       <h2>1. Data Stored Locally on Your Device</h2>
       <ul>
         <li>Settings, dictation history, lexicon words, macros, tones, custom app shortcuts, and 30-day rolling Research notes are saved locally in <code>%AppData%\Decibeat\</code>.</li>
-        <li>Your AI provider API keys and optional Control safety passphrase hash (salted iterative SHA-256) are stored strictly in Windows Credential Manager — never in plaintext files or logs.</li>
+        <li>The Windows app saves your required Gemini API key and optional provider keys in Windows Credential Manager. It sends a short test request to Gemini before saving a new key.</li>
       </ul>
 
       <h2>2. Audio &amp; Microphone Handling</h2>
@@ -57,8 +57,10 @@
         <li>Mode 3 Computer Control RAG sends only relevant tool schemas and redacted window/file metadata — stripping emails, tokens, API keys, query strings, and secret filenames.</li>
       </ul>
 
-      <h2>4. Computer Control Safety Boundary</h2>
-      <p>Mode 3 has zero file deletion and zero overwrite capabilities, blocks Windows/system/AppData directories and credential files, and requires both local safety sign-in and explicit confirmation before power, lock, close, or shell-combo actions.</p>
+      <h2>4. Google sign-in and Computer Control</h2>
+      <p>In the Windows app, only Computer Control requires Sign in with Google. Decibeat requests basic identity information (openid, email and profile). It checks the Google account identifier and verified email and uses your name and email to show which account unlocked Control. It cannot read your Gmail messages.</p>
+      <p>Decibeat uses the access token to fetch your profile directly from Google and does not save it to disk. Your sign-in name and email are held in memory until you lock Control or quit the app. Decibeat does not sell this Google account data, use it for advertising or pass it to AI providers. You can revoke access in <a class="text-link" href="https://myaccount.google.com/connections">Google Account connections</a>. The optional browser demo is separate from Windows sign-in.</p>
+      <p>Mode 3 has zero file deletion and zero overwrite capabilities, blocks Windows/system/AppData directories and credential files, and requires both Google sign-in and explicit confirmation before power, lock, close, or shell-combo actions.</p>
 
       <h2>5. Website Storage</h2>
       <p>The optional browser companion dashboard stores checklist items, app lists, and local notes solely inside your browser’s <code>localStorage</code>. No analytics pixels or third-party trackers are loaded.</p>
