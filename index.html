@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Decibeat — Talk once. Type, act, and control Windows safely.</title>
+  <meta name="description" content="Lightweight Windows 10/11 voice companion (~17 MB RAM) for Hindi, Hinglish, and English dictation, plain-text AI actions, and safe zero-delete control." />
+  <link rel="canonical" href="https://devanshd07o.github.io/Decibeat/" />
+  <meta name="theme-color" content="#eaf1f2" />
+  <meta property="og:title" content="Decibeat — Talk once. Type, act, and control Windows safely." />
+  <meta property="og:description" content="Lightweight Windows voice companion for Hindi, Hinglish, and English. Zero raw audio saved, zero file deletion, OS Credential Manager vault." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://devanshd07o.github.io/Decibeat/" />
+  <meta property="og:image" content="https://devanshd07o.github.io/Decibeat/assets/og-card.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Decibeat — Talk once. Type, act, and control Windows safely." />
+  <meta name="twitter:description" content="Lightweight Windows voice companion for Hindi, Hinglish, and English with zero file deletion and local OS-vault safety." />
+  <meta name="twitter:image" content="https://devanshd07o.github.io/Decibeat/assets/og-card.png" />
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Decibeat","operatingSystem":"Windows 10, Windows 11","applicationCategory":"ProductivityApplication","softwareVersion":"0.5.0","url":"https://devanshd07o.github.io/Decibeat/","description":"Lightweight Windows voice companion for Hindi, Hinglish, and English dictation, plain-text AI actions, zero-delete computer control, and isolated side-by-side research.","sameAs":["https://github.com/devanshd07o/Decibeat"]}
+  </script>
+  <link rel="icon" href="favicon.ico" />
+  <link rel="manifest" href="site.webmanifest" />
+  <link rel="stylesheet" href="css/tokens.css" />
+  <link rel="stylesheet" href="css/components.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-row">
+      <a class="brand-link" href="#top">
+        <img src="assets/decibeat-logo.png" alt="Decibeat logo" class="brand-logo" width="28" height="28" />
+        <img src="assets/decibeat-wordmark-ui.png" alt="Decibeat" class="brand-wordmark" width="66" height="20" />
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#demo">Demo</a>
+        <a href="#languages">Languages</a>
+        <a href="#handle">Edge Bar</a>
+        <a href="#pets">Pets</a>
+        <a href="#safety">Safety</a>
+        <a href="#tour">Tour</a>
+        <a href="dashboard.html">Dashboard</a>
+      </nav>
+      <div class="nav-cta">
+        <a class="btn btn-quiet btn-sm" href="https://github.com/devanshd07o/Decibeat" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="#download">
+          <span class="btn-ico" data-icon="download"></span>
+          <span>Get Windows</span>
+        </a>
+      </div>
+      <button type="button" class="nav-toggle" aria-label="Toggle menu" aria-expanded="false">
+        <span class="btn-ico" data-icon="menu"></span>
+      </button>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Light Sea-Glass Mineral Hero + Single-Use Diagonal Pattern Frame -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="hero-meta tabular">v0.5.0 · Windows 10/11 x64 · ~17 MB RAM · No raw audio saved</p>
+          <h1 class="hero-h1">
+            Speak freely. <span class="hero-h1-accent">Write clearly</span> on Windows.
+          </h1>
+          <p class="hero-lead">
+            Dictate Hindi, Hinglish, or English straight at your cursor, draft plain text or code, manage files without deletion, and look up answers privately beside a compact edge handle.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#download">
+              <span class="btn-ico" data-icon="download"></span>
+              <span>Get Decibeat for Windows</span>
+            </a>
+            <a class="btn btn-sweep" href="#tour">
+              <span class="btn-ico" data-icon="monitor"></span>
+              <span>See app screenshots</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="hero-frame">
+          <img src="assets/screens/desk.webp" alt="Decibeat Desk window showing the four-mode switcher, recent dictations, and Tempo companion" width="1440" height="919" />
+        </div>
+      </div>
+    </section>
+
+    <!-- TIER 1 FOCAL STAGE: Deep Pine Interactive 4-Mode Simulator -->
+    <section class="stage-band" id="demo">
+      <div class="container container--wide">
+        <div class="section-head">
+          <p class="section-eyebrow section-eyebrow--light">Interactive Example</p>
+          <h2 class="section-title section-title--light">Four modes from one edge handle.</h2>
+          <p class="section-sub section-sub--light">Select a command to preview Dictate, Action, Control, and Research. Scripted preview only — not the live app.</p>
+        </div>
+
+        <div class="sim-prompts" role="group" aria-label="Try a voice command">
+          <button type="button" class="sim-prompt-btn" data-sim-prompt="dictate" aria-pressed="true">
+            <span class="btn-ico" data-icon="mic"></span>
+            <span>1. Dictate message</span>
+          </button>
+          <button type="button" class="sim-prompt-btn" data-sim-prompt="action" aria-pressed="false">
+            <span class="btn-ico" data-icon="sparkles"></span>
+            <span>2. Draft helper code</span>
+          </button>
+          <button type="button" class="sim-prompt-btn" data-sim-prompt="control" aria-pressed="false">
+            <span class="btn-ico" data-icon="folder-check"></span>
+            <span>3. Copy PDF safely</span>
+          </button>
+          <button type="button" class="sim-prompt-btn" data-sim-prompt="research" aria-pressed="false">
+            <span class="btn-ico" data-icon="search"></span>
+            <span>4. Ask privately</span>
+          </button>
+        </div>
+
+        <div class="sim-desktop" id="sim-desktop" data-speaking="false">
+          <div class="sim-titlebar">
+            <div class="sim-app-tabs" role="tablist" aria-label="Simulated Windows apps">
+              <button type="button" class="sim-app-tab" role="tab" data-sim-tab="chat" aria-selected="true">
+                <span class="btn-ico" data-icon="message-square"></span>
+                <span>Chat</span>
+              </button>
+              <button type="button" class="sim-app-tab" role="tab" data-sim-tab="editor" aria-selected="false">
+                <span class="btn-ico" data-icon="code-xml"></span>
+                <span>Editor</span>
+              </button>
+              <button type="button" class="sim-app-tab" role="tab" data-sim-tab="files" aria-selected="false">
+                <span class="btn-ico" data-icon="folder"></span>
+                <span>Downloads</span>
+              </button>
+              <button type="button" class="sim-app-tab" role="tab" data-sim-tab="document" aria-selected="false">
+                <span class="btn-ico" data-icon="file-text"></span>
+                <span>Document</span>
+              </button>
+            </div>
+            <span class="sim-mode-label" id="sim-mode-label">Dictate · English output</span>
+          </div>
+
+          <div class="sim-canvas">
+            <div class="sim-main-col">
+              <div class="sim-pane" data-sim-pane="chat">
+                <div class="sim-pane-head">
+                  <span>Team Chat</span>
+                  <span>Writes at active cursor</span>
+                </div>
+                <div class="sim-output-box"><span id="sim-out-chat"></span><span class="sim-cursor" aria-hidden="true"></span></div>
+                <p class="sim-spoken-bar"><strong>Spoken:</strong><span id="sim-spoken-chat"></span></p>
+              </div>
+
+              <div class="sim-pane sim-pane--code" data-sim-pane="editor" hidden>
+                <div class="sim-pane-head">
+                  <span>helpers.py</span>
+                  <span>Plain code, no markdown</span>
+                </div>
+                <div class="sim-output-box"><span id="sim-out-editor"></span><span class="sim-cursor" aria-hidden="true"></span></div>
+                <p class="sim-spoken-bar"><strong>Spoken:</strong><span id="sim-spoken-editor"></span></p>
+              </div>
+
+              <div class="sim-pane" data-sim-pane="files" hidden>
+                <div class="sim-pane-head">
+                  <span>Downloads</span>
+                  <span>Delete disabled in Rust</span>
+                </div>
+                <div class="sim-file-list">
+                  <div class="sim-file-row"><span>Report.pdf</span><span>Original kept</span></div>
+                  <div class="sim-file-row sim-file-row--safe"><span>Archive\Report.pdf</span><span class="sim-file-note">Copied safely</span></div>
+                </div>
+                <p class="sim-spoken-bar"><strong>Spoken:</strong><span id="sim-spoken-files"></span></p>
+                <p class="sim-steps" id="sim-file-step"></p>
+              </div>
+
+              <div class="sim-pane" data-sim-pane="document" hidden>
+                <div class="sim-pane-head">
+                  <span>Draft.docx</span>
+                  <span>Editor untouched</span>
+                </div>
+                <div class="sim-output-box"><span id="sim-out-document"></span></div>
+                <p class="sim-spoken-bar"><strong>Spoken:</strong><span id="sim-spoken-document"></span></p>
+              </div>
+
+              <aside class="sim-reply-card" id="sim-reply-card" hidden aria-label="Local reply card preview">
+                <div class="sim-reply-head">
+                  <span>Side reply beside companion</span>
+                  <button type="button" class="sim-reply-close" id="sim-reply-close" aria-label="Close preview card">
+                    <span class="btn-ico" data-icon="x"></span>
+                  </button>
+                </div>
+                <p class="sim-reply-text" id="sim-reply-text"></p>
+              </aside>
+            </div>
+
+            <div class="sim-edge-dock" aria-hidden="true">
+              <img src="assets/pets.png" alt="" class="sim-pet-avatar" width="44" height="44" />
+              <div class="sim-wave"><i></i><i></i><i></i><i></i></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TIER 2: Output Script Switcher -->
+    <section class="band-canvas" id="languages">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow">Output Scripts</p>
+          <h2 class="section-title">Speak naturally. Pick the script you want typed.</h2>
+          <p class="section-sub">Mix Hindi and English in one sentence and toggle output format anytime with <kbd>Ctrl+Alt+L</kbd>. If cleanup fails, raw spoken text is preserved.</p>
+        </div>
+
+        <div class="morph-grid">
+          <div class="morph-col morph-col--input">
+            <span class="morph-label">
+              <span class="btn-ico" data-icon="mic"></span>
+              <span>Spoken input</span>
+            </span>
+            <p class="morph-quote">“Aaj shaam chaar baje meeting hai, usse pehle report tayyar kar dete hain.”</p>
+            <p class="morph-note">One everyday sentence, four clean output scripts.</p>
+          </div>
+          <div class="morph-col">
+            <div class="seg-group" role="group" aria-label="Choose output script">
+              <button type="button" class="seg-btn" data-script="english" aria-pressed="true">English</button>
+              <button type="button" class="seg-btn" data-script="hinglish" aria-pressed="false">Hinglish</button>
+              <button type="button" class="seg-btn" data-script="hinglish_dev" aria-pressed="false">ह-En</button>
+              <button type="button" class="seg-btn" data-script="hindi" aria-pressed="false">हिन्दी</button>
+            </div>
+            <p class="morph-quote" id="morph-output">Today's meeting is at 4 PM — let's get the report ready before then.</p>
+            <p class="morph-note" id="morph-note">Writes natural English at your cursor whether you speak Hindi, Hinglish, or English.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TIER 2: Adaptive Edge Bar Placement Lab -->
+    <section class="band-surface" id="handle">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow">Screen Edge Placement</p>
+          <h2 class="section-title">Rests on any free edge. Never blocks your taskbar.</h2>
+          <p class="section-sub">Snap the handle to Top, Left, or Right and switch between Edge Bar and Floating Button. It hides automatically during fullscreen video and games.</p>
+        </div>
+
+        <div class="edge-lab">
+          <div class="monitor-frame" id="edge-monitor" data-edge="left" data-style="bar" style="--active-pet-color:var(--pet-tempo);">
+            <div class="edge-handle">
+              <span class="edge-filament" aria-hidden="true"></span>
+              <img id="edge-pet-img" src="assets/pets.png" alt="Tempo companion" class="edge-pet-img" width="36" height="36" loading="lazy" />
+            </div>
+            <div class="monitor-note">
+              <strong id="edge-pet-name">Tempo · Default</strong>
+              <p>Hover the handle for the compact 4-mode switcher and Dashboard shortcut.</p>
+            </div>
+            <div class="monitor-taskbar">
+              <span class="btn-ico" data-icon="ban"></span>
+              <span>Windows taskbar avoided automatically</span>
+            </div>
+          </div>
+
+          <div class="edge-controls">
+            <div>
+              <p class="control-label">Screen edge</p>
+              <div class="seg-group" role="group" aria-label="Screen edge">
+                <button type="button" class="seg-btn" data-set-edge="top" aria-pressed="false">Top</button>
+                <button type="button" class="seg-btn" data-set-edge="left" aria-pressed="true">Left</button>
+                <button type="button" class="seg-btn" data-set-edge="right" aria-pressed="false">Right</button>
+                <button type="button" class="seg-btn" disabled>Bottom (Taskbar)</button>
+              </div>
+            </div>
+
+            <div>
+              <p class="control-label">Handle style</p>
+              <div class="seg-group" role="group" aria-label="Handle style">
+                <button type="button" class="seg-btn" data-set-style="bar" aria-pressed="true">Edge Bar</button>
+                <button type="button" class="seg-btn" data-set-style="float" aria-pressed="false">Floating Button</button>
+              </div>
+            </div>
+
+            <p class="morph-note">Choose which companion sits on this handle in the <a class="text-link" href="#pets">Companions section</a> below.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TIER 2: Dedicated Compact Pets & Classic Icon Showcase -->
+    <section class="band-canvas" id="pets">
+      <div class="container container--narrow">
+        <div class="section-head">
+          <p class="section-eyebrow">Companions</p>
+          <h2 class="section-title">Five companions or the classic app icon.</h2>
+          <p class="section-sub">Selecting any tile updates both the preview card and the edge handle above.</p>
+        </div>
+
+        <div class="pets-layout">
+          <div class="pet-strip" role="group" aria-label="Choose companion pet or classic icon">
+            <button type="button" class="pet-tile" data-set-pet="tempo" aria-pressed="true">
+              <span class="pet-crop pet-crop--0" aria-hidden="true"></span>
+              <span>Tempo</span>
+            </button>
+            <button type="button" class="pet-tile" data-set-pet="lyra" aria-pressed="false">
+              <span class="pet-crop pet-crop--1" aria-hidden="true"></span>
+              <span>Lyra</span>
+            </button>
+            <button type="button" class="pet-tile" data-set-pet="riff" aria-pressed="false">
+              <span class="pet-crop pet-crop--2" aria-hidden="true"></span>
+              <span>Riff</span>
+            </button>
+            <button type="button" class="pet-tile" data-set-pet="orion" aria-pressed="false">
+              <span class="pet-crop pet-crop--3" aria-hidden="true"></span>
+              <span>Orion</span>
+            </button>
+            <button type="button" class="pet-tile" data-set-pet="zenith" aria-pressed="false">
+              <span class="pet-crop pet-crop--4" aria-hidden="true"></span>
+              <span>Zenith</span>
+            </button>
+            <button type="button" class="pet-tile" data-set-pet="classic" aria-pressed="false">
+              <img src="assets/decibeat-logo.png" alt="" class="pet-crop--classic" width="52" height="52" />
+              <span>Classic</span>
+            </button>
+          </div>
+
+          <div class="pet-preview" id="pet-preview" style="--active-pet-color:var(--pet-tempo);">
+            <div class="pet-preview-head">
+              <img id="pet-preview-img" src="assets/pets.png" alt="Tempo companion preview" class="pet-preview-img" width="72" height="72" loading="lazy" />
+              <div>
+                <h3 id="pet-preview-title">Tempo</h3>
+                <p class="pet-preview-role" id="pet-preview-role">Default companion</p>
+              </div>
+            </div>
+            <p class="pet-preview-desc" id="pet-preview-desc">Warm amber trim on the edge bar. Active on the handle preview above.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TIER 3: Quiet Hairline Safety Ledger -->
+    <section class="band-surface" id="safety">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow">Safety Boundaries</p>
+          <h2 class="section-title">Three rules enforced directly in Rust.</h2>
+          <p class="section-sub">Checked in native code before any file or system action executes.</p>
+        </div>
+
+        <div class="safety-grid">
+          <article class="safety-col">
+            <h3>Zero-delete file manager</h3>
+            <p>Create folders, read, search, copy, and move without deleting or overwriting originals. Uses <code>create_new(true)</code> in user folders.</p>
+            <table class="trust-table">
+              <tr><td>Delete</td><td>Disabled</td></tr>
+              <tr><td>Overwrite</td><td>Disabled</td></tr>
+            </table>
+          </article>
+
+          <article class="safety-col">
+            <h3>Keys stay inside Windows</h3>
+            <p>Bring your own keys from Gemini, Groq, OpenRouter, OpenAI, Anthropic, Mistral, Cerebras, or xAI.</p>
+            <table class="trust-table">
+              <tr><td>API key storage</td><td>Credential Manager</td></tr>
+              <tr><td>Raw audio saved</td><td>Never</td></tr>
+              <tr><td>Slash macros</td><td>Offline, 0 API calls</td></tr>
+            </table>
+          </article>
+
+          <article class="safety-col">
+            <h3>Sign-in only for Control</h3>
+            <p>Dictate, Action, and Research open with zero account. Only Mode 3 Computer Control prompts for local sign-in.</p>
+            <table class="trust-table">
+              <tr><td>Dictate · Action · Research</td><td>No login</td></tr>
+              <tr><td>Mode 3 Computer Control</td><td>Local SHA-256</td></tr>
+              <tr><td>Power, lock, sleep</td><td>Manual confirm</td></tr>
+            </table>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Refined Real App Screenshot Slider -->
+    <section class="band-deck" id="tour">
+      <div class="container">
+        <div class="tour-top">
+          <div>
+            <p class="section-eyebrow">Real App Screenshots</p>
+            <h2 class="section-title">Decibeat v0.5.0 in five screens.</h2>
+          </div>
+          <div class="tour-counter tabular" id="tour-counter">01 / 05</div>
+        </div>
+
+        <div class="tour-rail" aria-hidden="true">
+          <div class="tour-rail-fill" id="tour-rail-fill"></div>
+        </div>
+
+        <div class="tour-tabs" role="tablist" aria-label="App screenshots">
+          <button type="button" class="tour-tab" role="tab" data-tour-idx="0" aria-selected="true">01 Desk</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-idx="1" aria-selected="false">02 Macros</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-idx="2" aria-selected="false">03 Control</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-idx="3" aria-selected="false">04 Research</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-idx="4" aria-selected="false">05 Tour</button>
+        </div>
+
+        <div class="tour-frame">
+          <img id="tour-shot" src="assets/screens/desk.webp" alt="Decibeat Desk showing the four-mode switcher, recent dictations, and Tempo companion" loading="lazy" width="1440" height="919" />
+        </div>
+
+        <div class="tour-caption">
+          <div>
+            <h3 id="tour-slide-title">01 · Desk</h3>
+            <p id="tour-slide-desc">Switch between Dictate, Action, Control, and Research, pick the output script, and scroll history while the command panel stays fixed.</p>
+          </div>
+          <div class="tour-nav-btns">
+            <button type="button" class="btn" id="tour-prev">
+              <span class="btn-ico" data-icon="arrow-left"></span>
+              <span>Prev</span>
+            </button>
+            <button type="button" class="btn btn-primary" id="tour-next">
+              <span>Next</span>
+              <span class="btn-ico" data-icon="arrow-right"></span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download & Build Checksum Band -->
+    <section class="download-band" id="download">
+      <div class="container download-layout">
+        <div>
+          <p class="section-eyebrow section-eyebrow--light">Windows 10 / 11 · x64</p>
+          <h2 class="section-title section-title--light">Download and verify build v0.5.0.</h2>
+          <p class="section-sub section-sub--light">Native Tauri 2 and Rust app. Microsoft Store MSIX manifest prepared in <code>packaging/msix/</code>.</p>
+        </div>
+
+        <div class="hero-actions">
+          <a class="btn btn-light" href="dashboard.html">
+            <span class="btn-ico" data-icon="layout-dashboard"></span>
+            <span>Open web dashboard</span>
+          </a>
+          <a class="btn btn-pine-outline" href="https://github.com/devanshd07o/Decibeat" rel="noopener">
+            <span class="btn-ico" data-icon="external-link"></span>
+            <span>Source on GitHub</span>
+          </a>
+        </div>
+
+        <div>
+          <div class="hash-row">
+            <div class="hash-box" id="build-hash">Decibeat v0.5.0 · 6,220,288 bytes · SHA256: E8BDC7AA63B0B4FE6AC77CDF5621DFB257F68837F172D8387FF4D7CA1651F1A1</div>
+            <button type="button" class="btn btn-pine-outline" id="btn-copy-hash">
+              <span class="btn-ico" data-icon="copy"></span>
+              <span>Copy hash</span>
+            </button>
+          </div>
+          <p class="copy-status" id="copy-status" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <p>© 2026 Decibeat. Local-first Windows voice workspace.</p>
+        <p class="footer-credit">UI controls adapted from <a href="https://github.com/uiverse-io/galaxy" rel="noopener">Uiverse Galaxy</a> (MIT) · Icons by Lucide (ISC).</p>
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="dashboard.html">Dashboard</a>
+        <a href="privacy.html">Privacy Policy</a>
+        <a href="terms.html">Terms &amp; Conditions</a>
+        <a href="https://github.com/devanshd07o/Decibeat" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="js/icons.js"></script>
+  <script src="js/site.js"></script>
+</body>
+</html>

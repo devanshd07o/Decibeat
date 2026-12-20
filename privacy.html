@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — Decibeat</title>
+  <meta name="description" content="Decibeat Privacy Policy: local-first storage, Windows Credential Manager API keys, zero raw audio retention, zero telemetry, and opt-in personal context." />
+  <link rel="canonical" href="https://devanshd07o.github.io/Decibeat/privacy.html" />
+  <meta name="theme-color" content="#eaf1f2" />
+  <link rel="icon" href="favicon.ico" />
+  <link rel="manifest" href="site.webmanifest" />
+  <link rel="stylesheet" href="css/tokens.css" />
+  <link rel="stylesheet" href="css/components.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-row">
+      <a class="brand-link" href="index.html">
+        <img src="assets/decibeat-logo.png" alt="Decibeat logo" class="brand-logo" width="28" height="28" />
+        <img src="assets/decibeat-wordmark-ui.png" alt="Decibeat" class="brand-wordmark" width="66" height="20" />
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="index.html">Home</a>
+        <a href="dashboard.html">Dashboard</a>
+        <a href="privacy.html" aria-current="page">Privacy</a>
+        <a href="terms.html">Terms</a>
+      </nav>
+      <div class="nav-cta">
+        <a class="btn btn-primary btn-sm" href="index.html#download">Windows app</a>
+      </div>
+      <button type="button" class="nav-toggle" aria-label="Toggle menu" aria-expanded="false">
+        <span class="btn-ico" data-icon="menu"></span>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <article class="legal-wrap">
+      <h1>Privacy Policy</h1>
+      <p class="legal-meta">Effective December 20, 2026</p>
+      <p>Decibeat is built local-first for Windows 10/11. We do not operate tracking servers, sell user data, or store your API keys outside your own operating system.</p>
+
+      <h2>1. Data Stored Locally on Your Device</h2>
+      <ul>
+        <li>Settings, dictation history, lexicon words, macros, tones, custom app shortcuts, and 30-day rolling Research notes are saved locally in <code>%AppData%\Decibeat\</code>.</li>
+        <li>Your AI provider API keys and optional Control safety passphrase hash (salted iterative SHA-256) are stored strictly in Windows Credential Manager — never in plaintext files or logs.</li>
+      </ul>
+
+      <h2>2. Audio &amp; Microphone Handling</h2>
+      <p>Microphone audio is captured into memory solely while you actively record a turn, transmitted directly to the AI speech provider you configured (BYOK), and discarded immediately afterwards. Raw audio clips are not persisted to disk.</p>
+
+      <h2>3. Third-Party AI Providers (BYOK)</h2>
+      <p>When you connect providers such as Google Gemini, Groq, OpenRouter, OpenAI, Anthropic, Mistral, Cerebras, or xAI, requests go directly from your PC to those providers under their respective privacy policies. Decibeat sends only the minimal context required:</p>
+      <ul>
+        <li>Local slash macros (e.g., <code>/signature</code>) expand inside Rust with zero network calls.</li>
+        <li>Personal profile autofill in Action Mode is strictly opt-in and disabled by default.</li>
+        <li>Mode 3 Computer Control RAG sends only relevant tool schemas and redacted window/file metadata — stripping emails, tokens, API keys, query strings, and secret filenames.</li>
+      </ul>
+
+      <h2>4. Computer Control Safety Boundary</h2>
+      <p>Mode 3 has zero file deletion and zero overwrite capabilities, blocks Windows/system/AppData directories and credential files, and requires both local safety sign-in and explicit confirmation before power, lock, close, or shell-combo actions.</p>
+
+      <h2>5. Website Storage</h2>
+      <p>The optional browser companion dashboard stores checklist items, app lists, and local notes solely inside your browser’s <code>localStorage</code>. No analytics pixels or third-party trackers are loaded.</p>
+
+      <h2>6. Contact &amp; Updates</h2>
+      <p>Privacy questions or security reports may be opened on the Decibeat GitHub repository: <a class="text-link" href="https://github.com/devanshd07o/Decibeat" rel="noopener">github.com/devanshd07o/Decibeat</a>.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <p>© 2026 Decibeat. Privacy-first by architecture.</p>
+        <p class="footer-credit">UI controls adapted from <a href="https://github.com/uiverse-io/galaxy" rel="noopener">Uiverse Galaxy</a> (MIT) · Icons by Lucide (ISC).</p>
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="dashboard.html">Dashboard</a>
+        <a href="privacy.html">Privacy Policy</a>
+        <a href="terms.html">Terms &amp; Conditions</a>
+        <a href="https://github.com/devanshd07o/Decibeat" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="js/icons.js"></script>
+  <script src="js/site.js"></script>
+</body>
+</html>
