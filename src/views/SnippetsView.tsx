@@ -24,8 +24,7 @@ export function SnippetsView({
         <div>
           <h1 className="view-title">Macros</h1>
           <p className="view-sub">
-            Short spoken triggers replaced instantly in Rust before pasting — zero
-            extra AI latency.
+            Say a short phrase to type a longer message.
           </p>
         </div>
       </div>
@@ -33,7 +32,7 @@ export function SnippetsView({
       <div className="sheet-card form-stack">
         <div className="two-col">
           <label className="field">
-            <span className="field-label">Trigger phrase</span>
+            <span className="field-label">What you say</span>
             <input
               type="text"
               className="input"
@@ -43,7 +42,7 @@ export function SnippetsView({
             />
           </label>
           <label className="field">
-            <span className="field-label">Replacement text</span>
+            <span className="field-label">What Decibeat types</span>
             <input
               type="text"
               className="input"
@@ -61,7 +60,7 @@ export function SnippetsView({
             onClick={onAdd}
           >
             <PlusIcon />
-            Add Snippet
+            Add macro
           </button>
         </div>
       </div>
@@ -69,8 +68,7 @@ export function SnippetsView({
       <div className="timeline">
         {snippets.length === 0 ? (
           <p className="empty-state">
-            No snippets yet. Create one like “mera address” or “meeting link” to
-            paste long phrases effortlessly.
+            Try “mera email” for your email address.
           </p>
         ) : (
           snippets.map((snip) => (

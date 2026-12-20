@@ -3,9 +3,12 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder};
 
 pub mod audio;
 pub mod autostart;
+mod companion;
 pub mod controller;
 mod ipc;
+pub mod models;
 pub mod overlay;
+pub mod pets;
 pub mod providers;
 pub mod settings;
 pub mod storage;
@@ -18,6 +21,11 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 
 #[cfg(desktop)]
 pub fn open_or_create_main_window(app: &AppHandle) -> Result<(), String> {
+    show_dashboard(app, "studio")
+}
+
+#[cfg(desktop)]
+fn show_dashboard(app: &AppHandle, section: &str) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         window
             .unminimize()
@@ -40,8 +48,10 @@ pub fn open_or_create_main_window(app: &AppHandle) -> Result<(), String> {
         .cloned()
         .ok_or_else(|| "Main window configuration not found in tauri.conf.json".to_string())?;
 
-    let window = WebviewWindowBuilder::from_config(app, &window_config)
-        .map_err(|err| format!("Failed to prepare main window builder: {err}"))?
+    let mut builder = WebviewWindowBuilder::from_config(app, &window_config)
+        .map_err(|err| format!("Failed to prepare main window builder: {err}"))?;
+    builder = builder.initialization_script(format!("window.__decibeatView = '{section}'"));
+    let window = builder
         .build()
         .map_err(|err| format!("Failed to create main window: {err}"))?;
 
@@ -72,6 +82,7 @@ pub fn run() {
 
                 let state = handle.state::<controller::AppState>();
                 let cfg = state.get_settings();
+                overlay::set_pet_size(cfg.pet_size);
 
                 // Native Win32 3D Liquid-Jelly Edge Bump / Capsule handle (~2 MB RAM, 0 WebView2).
                 let overlay_app = handle.clone();
@@ -92,23 +103,11 @@ pub fn run() {
                         overlay::OverlayAction::CancelRecord => {
                             controller::cancel_dictation(&overlay_app);
                         }
-                        overlay::OverlayAction::OpenDashboard => {
-                            if let Err(err) = open_or_create_main_window(&overlay_app) {
+                        overlay::OverlayAction::Navigate(section) => {
+                            if let Err(err) = show_dashboard(&overlay_app, section) {
                                 eprintln!("[decibeat] {err}");
                             }
-                            let _ = overlay_app.emit("decibeat://navigate", "studio");
-                        }
-                        overlay::OverlayAction::OpenSettings => {
-                            if let Err(err) = open_or_create_main_window(&overlay_app) {
-                                eprintln!("[decibeat] {err}");
-                            }
-                            let _ = overlay_app.emit("decibeat://navigate", "engine");
-                        }
-                        overlay::OverlayAction::FutureMode => {
-                            if let Err(err) = open_or_create_main_window(&overlay_app) {
-                                eprintln!("[decibeat] {err}");
-                            }
-                            let _ = overlay_app.emit("decibeat://navigate", "insights");
+                            let _ = overlay_app.emit("decibeat://navigate", section);
                         }
                         overlay::OverlayAction::Moved(x, y) => {
                             overlay_app
@@ -144,6 +143,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ipc::get_bootstrap,
+            models::refresh_models,
+            models::test_writer,
             ipc::save_settings,
             ipc::save_api_keys,
             ipc::test_api_connection,
@@ -153,6 +154,8 @@ pub fn run() {
             ipc::retry_last_dictation,
             ipc::discard_failed_audio,
             ipc::set_history_dismissed,
+            ipc::delete_capture,
+            ipc::pet_action,
             ipc::clear_history,
             ipc::add_snippet,
             ipc::delete_snippet,

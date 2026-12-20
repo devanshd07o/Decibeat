@@ -1,6 +1,7 @@
 //! OS-backed secure API key storage (Windows Credential Manager) with env fallback.
 //! Supports separate Gemini and Groq key pools. Keys are never written to JSON or logged.
 
+use crate::models::{Provider, ALL};
 use serde::Serialize;
 
 const GEMINI_TARGET: &str = "Decibeat/GeminiApiKeys";
@@ -154,7 +155,7 @@ fn save_keys(target: &str, raw: &str) -> Result<usize, String> {
     Ok(parsed.len())
 }
 
-fn load_keys_with_source(
+pub(crate) fn load_keys_with_source(
     target: &str,
     env_name: &str,
 ) -> Result<(Vec<String>, &'static str), String> {
@@ -173,28 +174,20 @@ fn load_keys_with_source(
     Ok((Vec::new(), "none"))
 }
 
-pub fn save_gemini_keys(raw: &str) -> Result<usize, String> {
-    save_keys(GEMINI_TARGET, raw)
+pub fn save_provider(provider: Provider, raw: &str) -> Result<usize, String> {
+    save_keys(provider.credentials().0, raw)
+}
+
+pub fn clear_provider(provider: Provider) -> Result<(), String> {
+    platform::clear_secret(provider.credentials().0)
 }
 
 pub fn load_gemini_keys_with_source() -> Result<(Vec<String>, &'static str), String> {
     load_keys_with_source(GEMINI_TARGET, GEMINI_ENV)
 }
 
-pub fn clear_gemini_keys() -> Result<(), String> {
-    platform::clear_secret(GEMINI_TARGET)
-}
-
-pub fn save_groq_keys(raw: &str) -> Result<usize, String> {
-    save_keys(GROQ_TARGET, raw)
-}
-
 pub fn load_groq_keys_with_source() -> Result<(Vec<String>, &'static str), String> {
     load_keys_with_source(GROQ_TARGET, GROQ_ENV)
-}
-
-pub fn clear_groq_keys() -> Result<(), String> {
-    platform::clear_secret(GROQ_TARGET)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,12 +199,7 @@ pub struct KeyStatus {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VaultStatus {
-    pub gemini: KeyStatus,
-    pub groq: KeyStatus,
-}
+pub type VaultStatus = std::collections::BTreeMap<Provider, KeyStatus>;
 
 fn build_key_status(target: &str, env_name: &str) -> KeyStatus {
     match load_keys_with_source(target, env_name) {
@@ -234,10 +222,12 @@ fn build_key_status(target: &str, env_name: &str) -> KeyStatus {
 }
 
 pub fn status() -> VaultStatus {
-    VaultStatus {
-        gemini: build_key_status(GEMINI_TARGET, GEMINI_ENV),
-        groq: build_key_status(GROQ_TARGET, GROQ_ENV),
-    }
+    ALL.into_iter()
+        .map(|p| {
+            let (target, env) = p.credentials();
+            (p, build_key_status(target, env))
+        })
+        .collect()
 }
 
 #[cfg(test)]

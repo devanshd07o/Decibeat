@@ -7,31 +7,31 @@ const INFO: Record<
   insights: {
     title: "Pulse",
     summary:
-      "Deep speaking-rhythm metrics planned for a future release — kept separate so Desk stays calm and fast.",
+      "See how your dictation habits change over time.",
     points: [
-      "Speaking speed (WPM) trends by app and language mode",
-      "Provider latency breakdown (Groq LPU vs Gemini Flash-Lite)",
-      "Daily quota headroom tracker across configured keys",
+      "Words per minute by app and language",
+      "How long each service takes to type your words",
+      "How much you can still dictate today",
     ],
   },
   scratchpad: {
     title: "Drafts",
     summary:
-      "A distraction-free voice memo canvas for long brainstorming sessions before pasting into any app.",
+      "Talk through an idea and save it as a draft.",
     points: [
       "Continuous dictation with section breaks and bullet formatting",
       "One-click cleanup into email, summary, or task list",
-      "Strictly local persistence with optional Markdown export",
+      "Save drafts on this PC or export them to a file",
     ],
   },
   transforms: {
     title: "Rewrite",
     summary:
-      "Voice commands and one-tap rewrites using Windows UI Automation (no computer vision or screenshots).",
+      "Select text and say how you want to change it.",
     points: [
       "Select text anywhere and reshape tone, length, or script",
       "Switch smoothly between Roman Hinglish, Devanagari, and English",
-      "Accessible straight from the extra slot on the Jelly Edge Bump",
+      "Open Rewrite from the floating microphone",
     ],
   },
 };
@@ -57,7 +57,7 @@ export function UpcomingView({
       </div>
 
       <div className="glass-card upcoming-card">
-        <p className="upcoming-kicker">Planned Scope</p>
+        <p className="upcoming-kicker">Planned features</p>
         <ul className="upcoming-list">
           {data.points.map((pt) => (
             <li key={pt}>{pt}</li>

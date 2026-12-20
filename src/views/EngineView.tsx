@@ -1,27 +1,28 @@
 import { MinimizeIcon, PowerIcon } from "../components/Icons";
 import { Switch } from "../components/Switch";
-import { geminiModelLabel, groqModelLabel } from "../lib/format";
+import { ModelPicker } from "../components/ModelPicker";
+import { modelLabel } from "../lib/format";
 import type {
   AppSettings,
   BootstrapPayload,
   ConnectionTestResult,
+  TransitionStyle,
   VaultStatus,
 } from "../types";
 
 export function EngineView({
   data,
+  onVaultChange,
   settings,
   vault,
   autostart,
   groqKeyDraft,
   geminiKeyDraft,
-  groqSttDraft,
   busy,
   groqTest,
   geminiTest,
   onGroqKeyChange,
   onGeminiKeyChange,
-  onGroqSttChange,
   onPersistSettings,
   onSaveKeys,
   onClearKeys,
@@ -33,18 +34,17 @@ export function EngineView({
   onQuit,
 }: {
   data: BootstrapPayload | null;
+  onVaultChange: (vault: VaultStatus) => void;
   settings: AppSettings;
   vault: VaultStatus | null;
   autostart: boolean;
   groqKeyDraft: string;
   geminiKeyDraft: string;
-  groqSttDraft: string;
   busy: string | null;
   groqTest: ConnectionTestResult | null;
   geminiTest: ConnectionTestResult | null;
   onGroqKeyChange: (val: string) => void;
   onGeminiKeyChange: (val: string) => void;
-  onGroqSttChange: (val: string) => void;
   onPersistSettings: (patch: Partial<AppSettings>, notice?: string) => void;
   onSaveKeys: (provider: "gemini" | "groq", raw: string) => void;
   onClearKeys: (provider: "gemini" | "groq") => void;
@@ -61,271 +61,232 @@ export function EngineView({
         <div>
           <h1 className="view-title">Preferences</h1>
           <p className="view-sub">
-            Voice engines, floating Edge Bump behavior, OS shortcuts, and local
-            storage controls.
+            Choose how you dictate and where your words appear.
           </p>
+        </div>
+        <div className="field">
+          <label className="field-label" htmlFor="transition-style">Transition Style</label>
+          <select
+            id="transition-style"
+            className="select select--compact"
+            value={settings.transitionStyle}
+            disabled={busy === "settings"}
+            onChange={(event) =>
+              onPersistSettings({ transitionStyle: event.target.value as TransitionStyle })
+            }
+          >
+            <option value="nib_flow">Nib Flow</option>
+            <option value="sea_glass_swell">Sea-Glass Swell</option>
+            <option value="edge_morph">Edge Morph</option>
+            <option value="subtle">Subtle</option>
+          </select>
+          <span className="motion-note meta-line">Windows reduced motion is on.</span>
         </div>
       </div>
 
       <div>
-        <div className="settings-band">
-          <div className="settings-side">
-            <h2 className="settings-heading">Fast Voice Engine</h2>
-            <p className="settings-desc">
-              Ultra-fast refinement (~500–1000 t/s free tier). Runs Refinement v2
-              after audio STT or direct Groq STT if configured.
-            </p>
-          </div>
-          <div className="form-stack">
-            <div className="toggle-line">
-              <div className="toggle-copy">
-                <span className="toggle-title">Enable Groq refinement</span>
-                <span className="toggle-sub">
-                  Source: {vault?.groq.source ?? "none"}
-                  {vault?.groq.previews.length
-                    ? ` · ${vault.groq.previews.join(", ")}`
-                    : ""}
-                </span>
+        {data?.catalog && vault && (
+          <ModelPicker
+            catalog={data.catalog}
+            settings={settings}
+            vault={vault}
+            busy={busy !== null}
+            onVaultChange={onVaultChange}
+            onPersistSettings={onPersistSettings}
+          />
+        )}
+        {(["gemini", "groq"] as const).map((provider) => {
+          const gemini = provider === "gemini";
+          const name = gemini ? "Gemini" : "Groq";
+          const key = vault?.[provider];
+          const draft = gemini ? geminiKeyDraft : groqKeyDraft;
+          const result = gemini ? geminiTest : groqTest;
+          const models = (gemini ? data?.availableGeminiModels : data?.availableGroqModels) ?? [];
+          const main = gemini ? settings.primaryModel : settings.groqModel;
+          const backup = gemini ? settings.fallbackModel : settings.groqFallbackModel;
+          const usingWhisper = settings.groqEnabled && vault?.groq.configured && settings.groqSttModel;
+
+          return (
+            <section className="settings-band" key={provider}>
+              <div className="settings-side">
+                <h2 className="settings-heading">{name}</h2>
+                <p className="settings-desc">
+                  {settings.writer?.useProviderAudio
+                    ? "Available when you switch back to your usual speech settings."
+                    : gemini
+                    ? usingWhisper
+                      ? "Types your words if Groq is unavailable."
+                      : "Turns your speech into text."
+                    : settings.writer
+                      ? "Use Whisper for speech recognition or switch back to Automatic for text cleanup."
+                      : "Optional. Tidies up punctuation and removes repeated words."}
+                </p>
               </div>
-              <Switch
-                checked={settings.groqEnabled}
-                disabled={busy === "settings"}
-                label="Enable Groq refinement"
-                onToggle={() =>
-                  onPersistSettings({ groqEnabled: !settings.groqEnabled })
-                }
-              />
-            </div>
-            <div className="input-row">
-              <input
-                type="password"
-                className="input"
-                value={groqKeyDraft}
-                onChange={(e) => onGroqKeyChange(e.target.value)}
-                placeholder="gsk_… key from console.groq.com/keys"
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <button
-                type="button"
-                className="btn btn--primary"
-                disabled={busy === "save-groq" || !groqKeyDraft.trim()}
-                onClick={() => onSaveKeys("groq", groqKeyDraft)}
-              >
-                Save
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy === "test-groq" || !vault?.groq.configured}
-                onClick={() => onTest("groq")}
-              >
-                {busy === "test-groq" ? "Testing…" : "Test"}
-              </button>
-              {vault?.groq.source === "vault" && (
-                <button
-                  type="button"
-                  className="btn btn--danger"
-                  onClick={() => onClearKeys("groq")}
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            {groqTest && (
-              <p className={`meta-line ${groqTest.ok ? "meta-ok" : ""}`}>
-                {groqTest.model}: {groqTest.message}
-              </p>
-            )}
-            <div className="two-col">
-              <label className="field">
-                <span className="field-label">Primary Groq model</span>
-                <select
-                  className="select"
-                  value={settings.groqModel}
-                  onChange={(e) =>
-                    onPersistSettings(
-                      { groqModel: e.target.value },
-                      "Groq model updated.",
-                    )
-                  }
-                >
-                  {(data?.availableGroqModels ?? []).map((m) => (
-                    <option key={m} value={m}>
-                      {groqModelLabel(m)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span className="field-label">Fallback Groq model</span>
-                <select
-                  className="select"
-                  value={settings.groqFallbackModel}
-                  onChange={(e) =>
-                    onPersistSettings(
-                      { groqFallbackModel: e.target.value },
-                      "Groq fallback updated.",
-                    )
-                  }
-                >
-                  {(data?.availableGroqModels ?? []).map((m) => (
-                    <option key={m} value={m}>
-                      {groqModelLabel(m)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <label className="field">
-              <span className="field-label">
-                Optional direct Groq STT audio model ID
-              </span>
-              <div className="input-row">
-                <input
-                  type="text"
-                  className="input"
-                  value={groqSttDraft}
-                  onChange={(e) => onGroqSttChange(e.target.value)}
-                  placeholder="Leave blank to use Gemini audio transcription"
-                  spellCheck={false}
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    onPersistSettings(
-                      { groqSttModel: groqSttDraft.trim() },
-                      "STT override saved.",
-                    )
-                  }
-                >
-                  Apply
-                </button>
+              <div className="form-stack">
+                {!gemini && (
+                  <div className="toggle-line">
+                    <span className="toggle-title">Use Groq</span>
+                    <Switch
+                      checked={settings.groqEnabled}
+                      disabled={busy !== null}
+                      label="Use Groq"
+                      onToggle={() => onPersistSettings({ groqEnabled: !settings.groqEnabled })}
+                    />
+                  </div>
+                )}
+                {key?.configured && (
+                  <div className="provider-status">
+                    <span>{key.source === "env" ? "Using a key from Windows" : "Key saved on this PC"}</span>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy !== null}
+                      aria-label={`Test ${name} connection`}
+                      onClick={() => onTest(provider)}
+                    >
+                      {busy === `test-${provider}` ? "Checking…" : "Test connection"}
+                    </button>
+                  </div>
+                )}
+                {result && result.model === main && (
+                  <p role="status" className={`meta-line ${result.ok ? "meta-ok" : ""}`}>
+                    {result.message}
+                  </p>
+                )}
+                <details className="preferences-options" key={key?.source} open={!key?.configured}>
+                  <summary>{key?.configured ? "Manage key" : `Connect ${name}`}</summary>
+                  <div className="input-row">
+                    <input
+                      type="password"
+                      className="input"
+                      aria-label={`${name} API key`}
+                      value={draft}
+                      onChange={(e) => (gemini ? onGeminiKeyChange : onGroqKeyChange)(e.target.value)}
+                      placeholder={`Paste your ${name} API key`}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn--primary"
+                      disabled={busy !== null || !draft.trim()}
+                      onClick={() => onSaveKeys(provider, draft)}
+                    >
+                      {key?.configured ? "Replace key" : "Save key"}
+                    </button>
+                    {key?.source === "vault" && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy !== null}
+                        onClick={() => onClearKeys(provider)}
+                      >
+                        Remove key
+                      </button>
+                    )}
+                  </div>
+                </details>
+                <details className="preferences-options">
+                  <summary>Model choices</summary>
+                  <div className="form-stack">
+                    <div className="two-col">
+                      <label className="field">
+                        <span className="field-label">{name} model</span>
+                        <select
+                          disabled={busy !== null}
+                          value={main}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            const other = next === backup ? main : backup;
+                            onPersistSettings(gemini
+                              ? { primaryModel: next, fallbackModel: other }
+                              : { groqModel: next, groqFallbackModel: other });
+                          }}
+                        >
+                          {models.map((id) => <option key={id} value={id}>{modelLabel(id)}</option>)}
+                        </select>
+                      </label>
+                      {models.length > 2 ? (
+                        <label className="field">
+                          <span className="field-label">Backup model</span>
+                          <select
+                            disabled={busy !== null}
+                            value={backup}
+                            onChange={(e) => onPersistSettings(gemini
+                              ? { fallbackModel: e.target.value }
+                              : { groqFallbackModel: e.target.value })}
+                          >
+                            {models.filter((id) => id !== main).map((id) => (
+                              <option key={id} value={id}>{modelLabel(id)}</option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : (
+                        <div className="field">
+                          <span className="field-label">Automatic backup</span>
+                          <span>{modelLabel(backup)}</span>
+                        </div>
+                      )}
+                    </div>
+                    {gemini && models.length >= 2 && (main !== models[0] || backup !== models[1]) && (
+                      <div className="actions-inline">
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={busy !== null}
+                          onClick={() => onPersistSettings({
+                            primaryModel: models[0],
+                            fallbackModel: models[1],
+                          })}
+                        >
+                          Use recommended models
+                        </button>
+                        <span className="meta-line">{modelLabel(models[0])} with {modelLabel(models[1])} as backup</span>
+                      </div>
+                    )}
+                    {!gemini && (
+                      <label className="field">
+                        <span className="field-label">Speech recognition</span>
+                        <select
+                          value={settings.groqSttModel}
+                          disabled={busy !== null || !settings.groqEnabled}
+                          onChange={(e) => onPersistSettings({ groqSttModel: e.target.value })}
+                        >
+                          <option value="">Gemini</option>
+                          {data?.availableSpeechModels?.map((id) => (
+                            <option key={id} value={id}>{modelLabel(id)}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                </details>
               </div>
-            </label>
-          </div>
-        </div>
+            </section>
+          );
+        })}
 
         <div className="settings-band">
           <div className="settings-side">
-            <h2 className="settings-heading">Audio Fallback</h2>
+            <h2 className="settings-heading">Dictation controls</h2>
             <p className="settings-desc">
-              Multimodal audio transcription and single-call fallback. Source:{" "}
-              {vault?.gemini.source ?? "none"}
-              {vault?.gemini.previews.length
-                ? ` · ${vault.gemini.previews.join(", ")}`
-                : ""}
-              .
-            </p>
-          </div>
-          <div className="form-stack">
-            <div className="input-row">
-              <input
-                type="password"
-                className="input"
-                value={geminiKeyDraft}
-                onChange={(e) => onGeminiKeyChange(e.target.value)}
-                placeholder="Override Gemini key(s) in Credential Vault"
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <button
-                type="button"
-                className="btn btn--primary"
-                disabled={busy === "save-gemini" || !geminiKeyDraft.trim()}
-                onClick={() => onSaveKeys("gemini", geminiKeyDraft)}
-              >
-                Save
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy === "test-gemini" || !vault?.gemini.configured}
-                onClick={() => onTest("gemini")}
-              >
-                {busy === "test-gemini" ? "Testing…" : "Test"}
-              </button>
-              {vault?.gemini.source === "vault" && (
-                <button
-                  type="button"
-                  className="btn btn--danger"
-                  onClick={() => onClearKeys("gemini")}
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            {geminiTest && (
-              <p className={`meta-line ${geminiTest.ok ? "meta-ok" : ""}`}>
-                {geminiTest.model}: {geminiTest.message}
-              </p>
-            )}
-            <div className="two-col">
-              <label className="field">
-                <span className="field-label">Primary Gemini model</span>
-                <select
-                  className="select"
-                  value={settings.primaryModel}
-                  onChange={(e) =>
-                    onPersistSettings(
-                      { primaryModel: e.target.value },
-                      "Gemini model updated.",
-                    )
-                  }
-                >
-                  {(data?.availableGeminiModels ?? []).map((m) => (
-                    <option key={m} value={m}>
-                      {geminiModelLabel(m)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span className="field-label">Fallback Gemini model</span>
-                <select
-                  className="select"
-                  value={settings.fallbackModel}
-                  onChange={(e) =>
-                    onPersistSettings(
-                      { fallbackModel: e.target.value },
-                      "Gemini fallback updated.",
-                    )
-                  }
-                >
-                  {(data?.availableGeminiModels ?? []).map((m) => (
-                    <option key={m} value={m}>
-                      {geminiModelLabel(m)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          </div>
-        </div>
-
-        <div className="settings-band">
-          <div className="settings-side">
-            <h2 className="settings-heading">Shortcuts &amp; Edge Bump</h2>
-            <p className="settings-desc">
-              Global trigger, 3D liquid-jelly edge bump or capsule, paste
-              injection, and silent boot.
+              Choose a shortcut and a place for the microphone.
             </p>
           </div>
           <div>
             <div className="toggle-line">
               <div className="toggle-copy">
-                <span className="toggle-title">Global hotkey</span>
-                <span className="toggle-sub">Toggle dictation from any app.</span>
+                <span className="toggle-title">Keyboard shortcut</span>
+                <span className="toggle-sub">Start or stop dictation in any app.</span>
               </div>
               <select
-                aria-label="Global dictation hotkey"
+                aria-label="Dictation shortcut"
                 className="select select--compact"
                 value={settings.hotkey}
                 onChange={(e) =>
                   onPersistSettings(
                     { hotkey: e.target.value },
-                    `Hotkey set to ${e.target.value}.`,
+                    `Shortcut set to ${e.target.value}.`,
                   )
                 }
               >
@@ -338,14 +299,14 @@ export function EngineView({
             </div>
             <div className="toggle-line">
               <div className="toggle-copy">
-                <span className="toggle-title">Floating Handle</span>
+                <span className="toggle-title">Floating microphone</span>
                 <span className="toggle-sub">
-                  Compact translucent 3D Win32 handle; zero focus steal.
+                  Start dictation without leaving your app.
                 </span>
               </div>
               <Switch
                 checked={settings.overlayEnabled}
-                label="Toggle Floating Handle"
+                label="Show floating microphone"
                 onToggle={() =>
                   onPersistSettings({ overlayEnabled: !settings.overlayEnabled })
                 }
@@ -353,13 +314,13 @@ export function EngineView({
             </div>
             <div className="toggle-line">
               <div className="toggle-copy">
-                <span className="toggle-title">Handle style</span>
+                <span className="toggle-title">Microphone shape</span>
                 <span className="toggle-sub">
-                  Edge Bump docks on any screen edge and expands on hover.
+                  Choose a slim bar or a button you can move.
                 </span>
               </div>
               <select
-                aria-label="Floating handle style"
+                aria-label="Microphone shape"
                 className="select select--compact"
                 value={settings.handleStyle}
                 onChange={(e) =>
@@ -368,20 +329,34 @@ export function EngineView({
                   })
                 }
               >
-                <option value="bump">Slim 3D Edge Bump</option>
-                <option value="capsule">3D Box Capsule</option>
+                <option value="bump">Edge bar</option>
+                <option value="capsule">Floating button</option>
               </select>
             </div>
+            <label className="toggle-line">
+              <span className="toggle-copy">
+                <span className="toggle-title">Pet size</span>
+                <span className="toggle-sub">Pets appear when you hover over the top edge bar.</span>
+              </span>
+              <select className="select select--compact" aria-label="Pet size" value={settings.petSize}
+                onChange={e => onPersistSettings({ petSize: Number(e.target.value) })}>
+                <option value={56}>Small</option>
+                <option value={76}>Medium</option>
+                <option value={88}>Large</option>
+                <option value={104}>Extra large</option>
+                <option value={0}>Classic bar</option>
+              </select>
+            </label>
             {settings.handleStyle === "bump" && (
               <div className="toggle-line">
                 <div className="toggle-copy">
-                  <span className="toggle-title">Docked edge</span>
+                  <span className="toggle-title">Screen edge</span>
                   <span className="toggle-sub">
-                    Drag the bump freely to snap to any edge, or pick here.
+                    You can also drag the bar to any edge.
                   </span>
                 </div>
                 <select
-                  aria-label="Edge bump dock side"
+                  aria-label="Screen edge"
                   className="select select--compact"
                   value={settings.handleEdge}
                   onChange={(e) =>
@@ -403,9 +378,9 @@ export function EngineView({
             )}
             <div className="toggle-line">
               <div className="toggle-copy">
-                <span className="toggle-title">Auto-hide during fullscreen video</span>
+                <span className="toggle-title">Hide in full screen</span>
                 <span className="toggle-sub">
-                  Hides automatically while watching videos or presenting.
+                  Keep the microphone out of presentations and videos.
                 </span>
               </div>
               <Switch
@@ -420,9 +395,9 @@ export function EngineView({
             </div>
             <div className="toggle-line">
               <div className="toggle-copy">
-                <span className="toggle-title">Auto-paste into active app</span>
+                <span className="toggle-title">Paste automatically</span>
                 <span className="toggle-sub">
-                  Unicode Ctrl+V injection with clipboard restore.
+                  Insert your words where you’re typing.
                 </span>
               </div>
               <Switch
@@ -437,7 +412,7 @@ export function EngineView({
               <div className="toggle-copy">
                 <span className="toggle-title">Start with Windows</span>
                 <span className="toggle-sub">
-                  Silent tray boot (~16 MB idle, 0 WebView2 overhead).
+                  Run in the background when you sign in.
                 </span>
               </div>
               <Switch
@@ -452,26 +427,25 @@ export function EngineView({
 
         <div className="settings-band">
           <div className="settings-side">
-            <h2 className="settings-heading">Storage &amp; Lifecycle</h2>
+            <h2 className="settings-heading">History &amp; app</h2>
             <p className="settings-desc">
-              Failed audio retry stays strictly in RAM and wipes automatically
-              on success or exit. Manage local archive below.
+              Captures stay on this PC. If dictation fails, you can retry until you quit.
             </p>
           </div>
           <div className="actions-inline">
             <button type="button" className="btn" onClick={onPurgeDismissed}>
-              Purge dismissed
+              Delete dismissed
             </button>
             <button
               type="button"
               className="btn btn--danger"
               onClick={onClearArchive}
             >
-              Clear archive
+              Delete all captures
             </button>
             <button type="button" className="btn" onClick={onHideToTray}>
               <MinimizeIcon />
-              Hide to Tray
+              Hide to tray
             </button>
             <button type="button" className="btn btn--danger" onClick={onQuit}>
               <PowerIcon />

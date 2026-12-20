@@ -31,8 +31,7 @@ export function StylesView({
         <div>
           <h1 className="view-title">Tones</h1>
           <p className="view-sub">
-            Decibeat inspects the active window title when dictation starts and
-            automatically applies the matching tone and formatting rule.
+            Choose how your writing sounds in each app.
           </p>
         </div>
       </div>
@@ -42,8 +41,11 @@ export function StylesView({
           <div key={st.id} className="list-row">
             <div className="list-main">
               <p className="list-title">{st.name}</p>
-              <p className="meta-line">Matches: {st.appKeywords}</p>
-              <p className="list-sub">{st.instruction}</p>
+              <details className="preferences-options">
+                <summary>Apps and writing instructions</summary>
+                <p className="meta-line">{st.appKeywords}</p>
+                <p className="list-sub">{st.instruction}</p>
+              </details>
             </div>
             <div className="actions-inline">
               <Switch
@@ -65,10 +67,10 @@ export function StylesView({
       </div>
 
       <div className="sheet-card form-stack">
-        <h2 className="section-title">New Style Profile</h2>
+        <h2 className="section-title">New tone</h2>
         <div className="two-col">
           <label className="field">
-            <span className="field-label">Profile name</span>
+            <span className="field-label">Tone name</span>
             <input
               type="text"
               className="input"
@@ -78,7 +80,7 @@ export function StylesView({
             />
           </label>
           <label className="field">
-            <span className="field-label">Window keywords (comma-separated)</span>
+            <span className="field-label">App names, separated by commas</span>
             <input
               type="text"
               className="input"
@@ -89,12 +91,12 @@ export function StylesView({
           </label>
         </div>
         <label className="field">
-          <span className="field-label">Tone &amp; formatting instruction</span>
+          <span className="field-label">How should it sound?</span>
           <textarea
             className="textarea"
             value={styleInstruction}
             onChange={(e) => onInstructionChange(e.target.value)}
-            placeholder="Describe how text should be shaped for these apps…"
+            placeholder="For example, keep replies short and friendly."
           />
         </label>
         <div className="actions-inline">
@@ -109,7 +111,7 @@ export function StylesView({
             onClick={onAdd}
           >
             <PlusIcon />
-            Add Style
+            Add tone
           </button>
         </div>
       </div>

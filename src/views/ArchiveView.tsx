@@ -13,6 +13,7 @@ export function ArchiveView({
   onSearchChange,
   onLangChange,
   onExport,
+  onDelete,
   onCopy,
   onToggleRaw,
   onToggleDismiss,
@@ -25,6 +26,7 @@ export function ArchiveView({
   onSearchChange: (val: string) => void;
   onLangChange: (val: string) => void;
   onExport: () => void;
+  onDelete: (id: number) => Promise<void>;
   onCopy: (entry: HistoryEntry) => void;
   onToggleRaw: (id: number) => void;
   onToggleDismiss: (entry: HistoryEntry) => void;
@@ -59,14 +61,13 @@ export function ArchiveView({
         <div>
           <h1 className="view-title">Captures</h1>
           <p className="view-sub">
-            Searchable local history persisted on this PC. Dismissed items remain
-            recoverable until purged.
+            Find past dictations or restore ones you dismissed.
           </p>
         </div>
         <div className="actions-inline">
           <button type="button" className="btn" onClick={onExport}>
             <DownloadIcon />
-            Export Markdown
+            Save as file
           </button>
         </div>
       </div>
@@ -81,7 +82,7 @@ export function ArchiveView({
             className="search-input"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search transcripts or target app…"
+            placeholder="Search dictations or apps…"
           />
         </div>
         <div className="filter-tabs" role="group" aria-label="Filter by language">
@@ -102,7 +103,7 @@ export function ArchiveView({
 
       {grouped.length === 0 ? (
         <div className="timeline">
-          <p className="empty-state">No transcripts match your current filter.</p>
+          <p className="empty-state">No matching dictations.</p>
         </div>
       ) : (
         grouped.map((group) => (
@@ -118,6 +119,7 @@ export function ArchiveView({
                   onCopy={onCopy}
                   onToggleRaw={onToggleRaw}
                   onToggleDismiss={onToggleDismiss}
+                  onDelete={onDelete}
                 />
               ))}
             </div>

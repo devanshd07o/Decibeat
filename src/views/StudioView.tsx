@@ -1,6 +1,8 @@
 import { useMemo } from "react";
 import { AcousticStage } from "../components/AcousticStage";
 import { CodeIcon, MailIcon, MessageIcon, SearchIcon } from "../components/Icons";
+import { Slogan } from "../components/Slogan";
+import { PetClub } from "../components/PetClub";
 import { TimelineRow } from "../components/TimelineRow";
 import type {
   AppSettings,
@@ -41,6 +43,7 @@ export function StudioView({
   status,
   settings,
   workspace,
+  onPets,
   busy,
   copiedId,
   expandedRawId,
@@ -60,6 +63,7 @@ export function StudioView({
   status: DictationStatus | null;
   settings: AppSettings | null;
   workspace: WorkspaceSnapshot;
+  onPets: (pets: NonNullable<WorkspaceSnapshot["pets"]>) => void;
   busy: string | null;
   copiedId: number | null;
   expandedRawId: number | null;
@@ -106,41 +110,43 @@ export function StudioView({
     [workspace.history],
   );
 
+  const openHistory = () => { onSearchJump(""); onOpenView("archive"); };
   const primaryStyles = workspace.styles.slice(0, 3);
 
   return (
     <div className="studio-grid">
       <section className="feed-pane" aria-label="Recent dictations">
         <div className="greet-block">
-          <h1 className="greet-title">
-            {anyReady ? "Speak freely." : "Connect a key to begin."}
-          </h1>
-          <p className="greet-sub">
-            {anyReady
-              ? "Your words land cleanly wherever you type."
-              : "Add a Gemini or Groq key in Preferences to activate dictation."}
-          </p>
+          <Slogan />
+          {anyReady ? (
+            <div className="desk-stats">
+              <span><b>{weeklyBars.buckets[6].words.toLocaleString()}</b> words today</span>
+              <span><b>{workspace.stats.totalSessions ?? 0}</b> dictations</span>
+              <span data-tip="Estimated typing time saved"><b>{workspace.stats.estimatedMinutesSaved ?? 0}</b> min saved</span>
+            </div>
+          ) : <p className="greet-sub">Set up voice typing to get started.</p>}
         </div>
 
         <button
           type="button"
           className="search-trigger"
-          onClick={() => {
-            onSearchJump("");
-            onOpenView("archive");
-          }}
+          onClick={openHistory}
         >
           <SearchIcon />
-          <span>Search recent dictations or target app…</span>
+          <span>Search dictations or apps…</span>
         </button>
 
+        <div className="recent-head">
+          <h2>Recent dictations</h2>
+          <button className="btn-link" onClick={openHistory}>View all →</button>
+        </div>
         <div className="notes-stack">
           {recentNotes.length === 0 ? (
             <div className="glass-card empty-card">
               <p className="empty-title">No dictations yet</p>
               <p className="empty-copy">
-                Focus any app and press <strong>{settings?.hotkey ?? "Ctrl+Shift+Space"}</strong>{" "}
-                or hover the translucent edge bump to speak.
+                Click where you want to type and press <strong>{settings?.hotkey ?? "Ctrl+Shift+Space"}</strong>{" "}
+                to start.
               </p>
             </div>
           ) : (
@@ -160,7 +166,7 @@ export function StudioView({
         </div>
       </section>
 
-      <aside className="command-deck" aria-label="Voice instrument deck">
+      <aside className="command-deck" aria-label="Voice typing">
         <AcousticStage
           phase={phase}
           audioLevel={status?.audioLevel ?? 0}
@@ -180,23 +186,16 @@ export function StudioView({
               <span className="rhythm-val">
                 {weeklyBars.totalWeekWords.toLocaleString()}
               </span>
-              <span className="rhythm-label">words this week</span>
+              <span className="rhythm-label">words</span>
             </div>
-            <div className="rhythm-meta">
-              {workspace.stats.streakDays > 0 && (
-                <span>{workspace.stats.streakDays}d streak</span>
-              )}
-              {workspace.stats.avgLatencyMs > 0 && (
-                <span>{workspace.stats.avgLatencyMs} ms</span>
-              )}
-            </div>
+            <span className="rhythm-meta">Last 7 days</span>
           </div>
 
           <div className="bars-7" aria-hidden="true">
             {weeklyBars.buckets.map((b, idx) => {
               const pct = b.words > 0 ? Math.max(16, Math.round((b.words / weeklyBars.maxWords) * 100)) : 12;
               return (
-                <div key={b.dayStart} className="bar-slot">
+                <div key={b.dayStart} className="bar-slot" data-tip={`${new Date(b.dayStart).toLocaleDateString(undefined, { weekday: "long" })} · ${b.words} words`}>
                   <div
                     className={
                       b.isToday && b.words > 0
@@ -217,7 +216,7 @@ export function StudioView({
         </div>
 
         {primaryStyles.length > 0 && (
-          <div className="tone-row" role="group" aria-label="Context styles">
+          <div className="tone-row" role="group" aria-label="Writing tones">
             {primaryStyles.map((st) => {
               const Icon = toneIcon(st.name);
               return (
@@ -235,6 +234,9 @@ export function StudioView({
             })}
           </div>
         )}
+        {workspace.pets && <PetClub progress={workspace.pets} history={workspace.history} onChange={onPets}
+          enabled={!!settings?.overlayEnabled && settings.handleStyle === "bump" && settings.handleEdge === "top" && !!settings.petSize}
+          onEnable={() => onPersistSettings({ overlayEnabled: true, handleStyle: "bump", handleEdge: "top", petSize: settings?.petSize || 76 })} />}
       </aside>
     </div>
   );

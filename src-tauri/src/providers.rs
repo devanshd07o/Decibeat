@@ -1,11 +1,4 @@
-//! Cloud STT + Ultra-Fast Refinement pipeline.
-//! Supports:
-//!   - Optional 2-stage ultra-fast pipeline when Groq key is configured:
-//!     Stage 1: Direct audio STT (user-configured Groq STT model if set, else Gemini verbatim STT)
-//!     Stage 2: Groq Cloud LPU refinement (openai/gpt-oss-20b ~1000 t/s, fallback openai/gpt-oss-120b)
-//!   - Automatic single-call Gemini STT + Refinement fallback (gemini-3.5-flash-lite -> gemini-3.1-flash-lite)
-//!
-//! Model IDs strictly match C:\Users\devan\.gemini\ai_models_registry.json (plus live-verified Flash-Lite speed defaults).
+//! Speech recognition and text cleanup using Gemini and Groq.
 
 use std::time::{Duration, Instant};
 
@@ -89,6 +82,7 @@ struct RefinementPayload {
 
 pub fn build_shared_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(24))
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(45))
@@ -272,8 +266,24 @@ fn parse_refinement_json(raw_output: &str) -> (String, String) {
     (plain.clone(), plain)
 }
 
-fn model_supports_thinking_zero(model: &str) -> bool {
-    model.contains("3.6-flash") || model.contains("3.8-flash")
+// Avoid displaying or logging request URLs, provider response bodies or key fragments.
+pub(crate) fn provider_error(name: &str, code: u16) -> String {
+    match code {
+        401 | 403 => format!("{name} denied access. Check your key and model permissions."),
+        404 => format!("This {name} model is unavailable. Choose another in Preferences."),
+        413 => format!("This recording is too long for {name}. Try a shorter one."),
+        429 => format!("You've reached a {name} usage limit. Wait a bit and try again."),
+        500..=599 => format!("{name} is temporarily unavailable. Try again in a moment."),
+        _ => format!("{name} couldn't process the request. Check your key or try another model."),
+    }
+}
+
+pub(crate) fn network_error(name: &str, error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        format!("{name} took too long. Try again or choose another model.")
+    } else {
+        format!("Couldn't reach {name}. Check your internet connection and try again.")
+    }
 }
 
 fn build_order(primary: &str, fallback: &str) -> Vec<String> {
@@ -291,7 +301,7 @@ async fn groq_transcribe_audio(
     stt_model: &str,
 ) -> Result<String, String> {
     let mut last_err = String::from("No Groq STT attempt made.");
-    for (idx, api_key) in groq_keys.iter().enumerate() {
+    for api_key in groq_keys {
         let part = multipart::Part::bytes(wav_bytes.to_vec())
             .file_name("dictation.wav")
             .mime_str("audio/wav")
@@ -309,7 +319,7 @@ async fn groq_transcribe_audio(
         {
             Ok(r) => r,
             Err(err) => {
-                last_err = format!("Groq STT network error (key #{}): {err}", idx + 1);
+                last_err = network_error("Groq", &err);
                 continue;
             }
         };
@@ -318,18 +328,11 @@ async fn groq_transcribe_audio(
             let parsed: GroqTranscribeResponse = resp
                 .json()
                 .await
-                .map_err(|err| format!("Invalid Groq STT JSON: {err}"))?;
+                .map_err(|_| "Couldn't read the reply from Groq. Please try again.".to_string())?;
             return Ok(parsed.text.unwrap_or_default().trim().to_string());
         }
         let code = resp.status().as_u16();
-        let snip: String = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(160)
-            .collect();
-        last_err = format!("Groq STT {stt_model} HTTP {code}: {snip}");
+        last_err = provider_error("Groq", code);
         if code == 400 {
             break;
         }
@@ -362,7 +365,7 @@ async fn groq_refine_text(
             ]
         });
 
-        for (idx, api_key) in groq_keys.iter().enumerate() {
+        for api_key in groq_keys {
             let resp = match client
                 .post(GROQ_CHAT_URL)
                 .bearer_auth(api_key)
@@ -372,16 +375,15 @@ async fn groq_refine_text(
             {
                 Ok(r) => r,
                 Err(err) => {
-                    last_err = format!("Groq {model} network error (key #{}): {err}", idx + 1);
+                    last_err = network_error("Groq", &err);
                     continue;
                 }
             };
 
             if resp.status().is_success() {
-                let parsed: GroqChatResponse = resp
-                    .json()
-                    .await
-                    .map_err(|err| format!("Invalid Groq JSON ({model}): {err}"))?;
+                let parsed: GroqChatResponse = resp.json().await.map_err(|_| {
+                    "Couldn't read the reply from Groq. Please try again.".to_string()
+                })?;
                 let content = parsed
                     .choices
                     .and_then(|mut c| c.pop())
@@ -393,18 +395,11 @@ async fn groq_refine_text(
                 if !content.is_empty() {
                     return Ok((content, model.clone()));
                 }
-                last_err = format!("Groq {model} returned empty content.");
+                last_err = "Groq didn't return any text. Try again.".to_string();
                 continue;
             }
             let code = resp.status().as_u16();
-            let snip: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect();
-            last_err = format!("Groq {model} key #{} HTTP {code}: {snip}", idx + 1);
+            last_err = provider_error("Groq", code);
             if code == 400 {
                 break;
             }
@@ -425,10 +420,7 @@ async fn gemini_raw_transcribe(
     let mut last_err = String::from("No Gemini STT attempt made.");
 
     for model in &models {
-        let mut gen_cfg = json!({ "temperature": 0.0 });
-        if model_supports_thinking_zero(model) {
-            gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
-        }
+        let gen_cfg = json!({ "temperature": 0.0 });
         let body = json!({
             "contents": [{
                 "role": "user",
@@ -441,7 +433,7 @@ async fn gemini_raw_transcribe(
         });
 
         let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
-        for (idx, api_key) in gemini_keys.iter().enumerate() {
+        for api_key in gemini_keys {
             let resp = match client
                 .post(&url)
                 .header("x-goog-api-key", api_key)
@@ -451,27 +443,19 @@ async fn gemini_raw_transcribe(
             {
                 Ok(r) => r,
                 Err(err) => {
-                    last_err = format!("Gemini {model} network error (key #{}): {err}", idx + 1);
+                    last_err = network_error("Gemini", &err);
                     continue;
                 }
             };
             if resp.status().is_success() {
-                let parsed: GeminiResponse = resp
-                    .json()
-                    .await
-                    .map_err(|err| format!("Invalid Gemini JSON ({model}): {err}"))?;
+                let parsed: GeminiResponse = resp.json().await.map_err(|_| {
+                    "Couldn't read the reply from Gemini. Please try again.".to_string()
+                })?;
                 let text = extract_gemini_text(parsed);
                 return Ok((text, model.clone()));
             }
             let code = resp.status().as_u16();
-            let snip: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect();
-            last_err = format!("Gemini {model} key #{} HTTP {code}: {snip}", idx + 1);
+            last_err = provider_error("Gemini", code);
             if code == 400 {
                 break;
             }
@@ -497,13 +481,10 @@ async fn gemini_combined(
     let mut last_err = String::from("No Gemini attempt made.");
 
     for model in &models {
-        let mut gen_cfg = json!({
+        let gen_cfg = json!({
             "temperature": 0.05,
             "responseMimeType": "application/json"
         });
-        if model_supports_thinking_zero(model) {
-            gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
-        }
         let body = json!({
             "system_instruction": { "parts": [{ "text": system_prompt }] },
             "contents": [{
@@ -517,7 +498,7 @@ async fn gemini_combined(
         });
 
         let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
-        for (idx, api_key) in gemini_keys.iter().enumerate() {
+        for api_key in gemini_keys {
             let resp = match client
                 .post(&url)
                 .header("x-goog-api-key", api_key)
@@ -527,28 +508,20 @@ async fn gemini_combined(
             {
                 Ok(r) => r,
                 Err(err) => {
-                    last_err = format!("Gemini {model} network error (key #{}): {err}", idx + 1);
+                    last_err = network_error("Gemini", &err);
                     continue;
                 }
             };
             if resp.status().is_success() {
-                let parsed: GeminiResponse = resp
-                    .json()
-                    .await
-                    .map_err(|err| format!("Invalid Gemini JSON ({model}): {err}"))?;
+                let parsed: GeminiResponse = resp.json().await.map_err(|_| {
+                    "Couldn't read the reply from Gemini. Please try again.".to_string()
+                })?;
                 let text = extract_gemini_text(parsed);
                 let (raw, refined) = parse_refinement_json(&text);
                 return Ok((raw, refined, model.clone()));
             }
             let code = resp.status().as_u16();
-            let snip: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect();
-            last_err = format!("Gemini {model} key #{} HTTP {code}: {snip}", idx + 1);
+            last_err = provider_error("Gemini", code);
             if code == 400 {
                 break;
             }
@@ -587,6 +560,7 @@ pub async fn transcribe_and_refine(
     groq_primary: &str,
     groq_fallback: &str,
     groq_stt_model: &str,
+    writer: Option<&crate::models::Writer>,
     language_mode: &LanguageMode,
     dictionary: &[String],
     style_instruction: Option<&str>,
@@ -598,49 +572,85 @@ pub async fn transcribe_and_refine(
     let use_groq = groq_enabled && !groq_keys.is_empty();
     let has_groq_stt = use_groq && !groq_stt_model.trim().is_empty();
 
-    if !has_groq_stt && gemini_keys.is_empty() {
-        return Err(
-            "Add a Gemini API key (or Groq key + STT model) in Settings before recording."
-                .to_string(),
-        );
+    if !has_groq_stt && gemini_keys.is_empty() && !writer.is_some_and(|w| w.use_provider_audio) {
+        return Err("Connect Gemini or choose a Groq speech model in Preferences.".to_string());
     }
 
     let started = Instant::now();
 
-    // Fast Path A: Groq STT (if user configured STT model) + Groq LPU refinement
-    if has_groq_stt {
-        if let Ok(raw) = groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model).await {
-            if raw.is_empty() {
-                return Ok(TranscriptionResult {
-                    raw_text: String::new(),
-                    refined_text: String::new(),
-                    model_used: groq_stt_model.to_string(),
-                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                });
-            }
-            if let Ok((refined, refine_model)) = groq_refine_text(
-                client,
-                &raw,
-                groq_keys,
-                groq_primary,
-                groq_fallback,
-                language_mode,
-                dictionary,
-                style_instruction,
+    if let Some(writer) = writer {
+        writer.validate()?;
+        let (raw, speech) = if writer.use_provider_audio {
+            (
+                writer.transcribe(client, wav_bytes).await?,
+                writer.provider.name().to_string(),
             )
-            .await
-            {
-                return Ok(TranscriptionResult {
-                    raw_text: raw,
-                    refined_text: strip_redundant_list_markers(&refined),
-                    model_used: format!("{groq_stt_model} + {refine_model}"),
-                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                });
-            }
+        } else if has_groq_stt {
+            (
+                groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model).await?,
+                groq_stt_model.to_string(),
+            )
+        } else {
+            gemini_raw_transcribe(
+                client,
+                wav_bytes,
+                gemini_keys,
+                gemini_primary,
+                gemini_fallback,
+            )
+            .await?
+        };
+        let refined = if raw.is_empty() {
+            String::new()
+        } else {
+            let prompt = build_groq_refine_prompt(language_mode, dictionary, style_instruction);
+            writer.write(client, &prompt, &raw).await?
+        };
+        return Ok(TranscriptionResult {
+            raw_text: raw,
+            refined_text: strip_redundant_list_markers(&refined),
+            model_used: format!("{speech} + {} ({})", writer.model, writer.provider.name()),
+            latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        });
+    }
+
+    // Preserve the actual Groq error when no Gemini backup is configured.
+    if has_groq_stt {
+        let direct = async {
+            let raw = groq_transcribe_audio(client, wav_bytes, groq_keys, groq_stt_model).await?;
+            let (refined, model_used) = if raw.is_empty() {
+                (String::new(), groq_stt_model.to_string())
+            } else {
+                let (text, model) = groq_refine_text(
+                    client,
+                    &raw,
+                    groq_keys,
+                    groq_primary,
+                    groq_fallback,
+                    language_mode,
+                    dictionary,
+                    style_instruction,
+                )
+                .await?;
+                (
+                    strip_redundant_list_markers(&text),
+                    format!("{groq_stt_model} + {model}"),
+                )
+            };
+            Ok(TranscriptionResult {
+                raw_text: raw,
+                refined_text: refined,
+                model_used,
+                latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            })
+        }
+        .await;
+        if direct.is_ok() || gemini_keys.is_empty() {
+            return direct;
         }
     }
 
-    // Fast Path B: Gemini verbatim STT + Groq LPU ultra-fast refinement (1000 t/s)
+    // Gemini transcription followed by Groq cleanup.
     if use_groq && !gemini_keys.is_empty() {
         match gemini_raw_transcribe(
             client,
@@ -716,158 +726,113 @@ pub async fn transcribe_and_refine(
     })
 }
 
-pub async fn test_gemini_connection(
-    client: &reqwest::Client,
-    api_keys: &[String],
-    source: &str,
-    model: &str,
-) -> ConnectionTestResult {
-    if api_keys.is_empty() {
-        return ConnectionTestResult {
-            ok: false,
-            provider: "gemini".to_string(),
-            model: model.to_string(),
-            latency_ms: 0,
-            source: source.to_string(),
-            message: "No Gemini API key configured.".to_string(),
-        };
-    }
-
-    let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
-    let mut gen_cfg = json!({ "temperature": 0.1 });
-    if model_supports_thinking_zero(model) {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
-    }
-    let body = json!({
-        "contents": [{ "parts": [{ "text": "Reply with ok" }] }],
-        "generationConfig": gen_cfg
-    });
-
-    let started = Instant::now();
-    match client
-        .post(&url)
-        .header("x-goog-api-key", &api_keys[0])
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if resp.status().is_success() {
-                ConnectionTestResult {
-                    ok: true,
-                    provider: "gemini".to_string(),
-                    model: model.to_string(),
-                    latency_ms,
-                    source: source.to_string(),
-                    message: format!("Connected in {latency_ms} ms ({source})."),
-                }
-            } else {
-                let code = resp.status().as_u16();
-                let snip: String = resp
-                    .text()
-                    .await
-                    .unwrap_or_default()
-                    .chars()
-                    .take(120)
-                    .collect();
-                ConnectionTestResult {
-                    ok: false,
-                    provider: "gemini".to_string(),
-                    model: model.to_string(),
-                    latency_ms,
-                    source: source.to_string(),
-                    message: format!("HTTP {code}: {snip}"),
-                }
-            }
-        }
-        Err(err) => ConnectionTestResult {
-            ok: false,
-            provider: "gemini".to_string(),
-            model: model.to_string(),
-            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            source: source.to_string(),
-            message: format!("Request failed: {err}"),
-        },
+fn test_reply_ok(provider: &str, body: &serde_json::Value) -> bool {
+    if provider == "groq" {
+        let choice = &body["choices"][0];
+        choice["finish_reason"] == "stop"
+            && choice["message"]["content"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+    } else {
+        let candidate = &body["candidates"][0];
+        candidate["finishReason"] == "STOP"
+            && candidate["content"]["parts"]
+                .as_array()
+                .is_some_and(|parts| {
+                    parts.iter().any(|p| {
+                        p["thought"] != true
+                            && p["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+                    })
+                })
     }
 }
 
-pub async fn test_groq_connection(
+pub async fn test_connection(
     client: &reqwest::Client,
     api_keys: &[String],
     source: &str,
     model: &str,
+    provider: &str,
 ) -> ConnectionTestResult {
-    if api_keys.is_empty() {
-        return ConnectionTestResult {
-            ok: false,
-            provider: "groq".to_string(),
-            model: model.to_string(),
-            latency_ms: 0,
-            source: source.to_string(),
-            message: "No Groq API key configured.".to_string(),
-        };
-    }
-
-    let body = json!({
-        "model": model,
-        "temperature": 0.0,
-        "max_tokens": 8,
-        "messages": [{ "role": "user", "content": "Reply with ok" }]
-    });
-
     let started = Instant::now();
-    match client
-        .post(GROQ_CHAT_URL)
-        .bearer_auth(&api_keys[0])
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if resp.status().is_success() {
-                ConnectionTestResult {
-                    ok: true,
-                    provider: "groq".to_string(),
-                    model: model.to_string(),
-                    latency_ms,
-                    source: source.to_string(),
-                    message: format!("Connected in {latency_ms} ms ({source})."),
-                }
-            } else {
-                let code = resp.status().as_u16();
-                let snip: String = resp
-                    .text()
-                    .await
-                    .unwrap_or_default()
-                    .chars()
-                    .take(120)
-                    .collect();
-                ConnectionTestResult {
-                    ok: false,
-                    provider: "groq".to_string(),
-                    model: model.to_string(),
-                    latency_ms,
-                    source: source.to_string(),
-                    message: format!("HTTP {code}: {snip}"),
-                }
+    let name = if provider == "groq" { "Groq" } else { "Gemini" };
+    let mut result = ConnectionTestResult {
+        ok: false,
+        provider: provider.to_string(),
+        model: model.to_string(),
+        latency_ms: 0,
+        source: source.to_string(),
+        message: format!("Add a {name} key first."),
+    };
+
+    for key in api_keys {
+        let request = if provider == "groq" {
+            client.post(GROQ_CHAT_URL).bearer_auth(key).json(&json!({
+                "model": model,
+                "temperature": 0.0,
+                // Reasoning and visible text share the completion budget.
+                "max_tokens": 128,
+                "messages": [{ "role": "user", "content": "Reply with ok" }]
+            }))
+        } else {
+            client
+                .post(format!("{GEMINI_API_BASE}/{model}:generateContent"))
+                .header("x-goog-api-key", key)
+                .json(&json!({
+                    "contents": [{ "parts": [{ "text": "Reply with ok" }] }],
+                    "generationConfig": { "temperature": 0.1 }
+                }))
+        };
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                result.message = network_error(name, &error);
+                break;
             }
+        };
+        let code = response.status().as_u16();
+        if !response.status().is_success() {
+            result.message = provider_error(name, code);
+            if matches!(code, 400 | 401 | 403 | 429) {
+                continue;
+            }
+            break;
         }
-        Err(err) => ConnectionTestResult {
-            ok: false,
-            provider: "groq".to_string(),
-            model: model.to_string(),
-            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            source: source.to_string(),
-            message: format!("Request failed: {err}"),
-        },
+        if response
+            .json::<serde_json::Value>()
+            .await
+            .is_ok_and(|body| test_reply_ok(provider, &body))
+        {
+            result.ok = true;
+            result.message = format!("{name} is working.");
+        } else {
+            result.message =
+                format!("{name} didn't finish its reply. Try again or choose another model.");
+        }
+        break;
     }
+    result.latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_requires_a_completed_visible_reply() {
+        let truncated = json!({"choices":[{"finish_reason":"length","message":{"content":""}}]});
+        assert!(!test_reply_ok("groq", &truncated));
+        assert!(!test_reply_ok("gemini", &json!({"candidates":[]})));
+        assert!(test_reply_ok(
+            "groq",
+            &json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]})
+        ));
+        assert!(test_reply_ok(
+            "gemini",
+            &json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]})
+        ));
+    }
 
     #[test]
     fn parses_clean_json_and_code_fenced_json() {

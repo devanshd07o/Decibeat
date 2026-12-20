@@ -19,7 +19,8 @@ mod platform {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -207,39 +208,94 @@ mod platform {
         Ok(())
     }
 
-    pub fn inject_text(text: &str, target: Option<&TargetWindow>) -> Result<(), String> {
-        if text.is_empty() {
-            return Ok(());
-        }
-
-        let previous_clipboard = read_clipboard_utf16();
-        let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        write_clipboard_utf16(&wide_text)?;
-
-        if let Some(win) = target {
-            if win.hwnd != 0 {
-                let hwnd = HWND(win.hwnd as *mut std::ffi::c_void);
-                // SAFETY: Best-effort restore of previous foreground target window.
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                }
-                thread::sleep(Duration::from_millis(45));
+    // Check only the expected span immediately before the caret. Never log editor content.
+    fn matches_paste(text: &str) -> Option<bool> {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::UI::Accessibility::*;
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
             }
         }
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+            let _apartment = Apartment;
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let field = automation.GetFocusedElement().ok()?;
+            if field.CurrentIsPassword().ok()?.as_bool() {
+                return None;
+            }
+            let pattern: IUIAutomationTextPattern =
+                field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let range = pattern.GetSelection().ok()?.GetElement(0).ok()?;
+            let start = TextPatternRangeEndpoint_Start;
+            let end = TextPatternRangeEndpoint_End;
+            if range.CompareEndpoints(start, &range, end).ok()? != 0 {
+                return Some(false);
+            }
+            let len = i32::try_from(text.chars().count()).ok()?;
+            range
+                .MoveEndpointByUnit(start, TextUnit_Character, -len)
+                .ok()?;
+            let actual = range.GetText(len.saturating_mul(2)).ok()?.to_string();
+            Some(
+                actual.replace("\r\n", "\n").replace('\r', "\n")
+                    == text.replace("\r\n", "\n").replace('\r', "\n"),
+            )
+        }
+    }
 
-        send_ctrl_v()?;
-
-        // Wait briefly so the target app reads CF_UNICODETEXT before restoring prior clipboard.
-        if let Some(prev) = previous_clipboard {
+    pub fn inject_text(text: &str, target: Option<&TargetWindow>) -> Result<bool, String> {
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let win = target.ok_or("No destination window.")?;
+        let hwnd = HWND(win.hwnd as *mut std::ffi::c_void);
+        if unsafe { GetForegroundWindow() } != hwnd {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            thread::sleep(Duration::from_millis(45));
+        }
+        let focused = || unsafe { GetForegroundWindow() == hwnd && !hwnd.0.is_null() };
+        if !focused() {
+            return Err("Destination window unavailable.".into());
+        }
+        let before = matches_paste(text);
+        if !focused() {
+            return Err("Destination changed.".into());
+        }
+        let previous = read_clipboard_utf16();
+        write_clipboard_utf16(&text.encode_utf16().collect::<Vec<_>>())?;
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        let sent = if focused() {
+            send_ctrl_v()
+        } else {
+            Err("Destination changed.".into())
+        };
+        if let Some(prev) = previous {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(320));
-                if let Err(err) = write_clipboard_utf16(&prev) {
-                    eprintln!("[decibeat] Failed to restore clipboard: {err}");
+                if unsafe { GetClipboardSequenceNumber() } == seq {
+                    let _ = write_clipboard_utf16(&prev);
                 }
             });
         }
-
-        Ok(())
+        sent?;
+        if before == Some(false) {
+            for delay in [65, 135] {
+                thread::sleep(Duration::from_millis(delay));
+                if !focused() {
+                    break;
+                }
+                if matches_paste(text) == Some(true) && focused() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn parse_hotkey(spec: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
@@ -345,7 +401,7 @@ mod platform {
         None
     }
 
-    pub fn inject_text(_text: &str, _target: Option<&TargetWindow>) -> Result<(), String> {
+    pub fn inject_text(_text: &str, _target: Option<&TargetWindow>) -> Result<bool, String> {
         Err("Native text injection is currently implemented on Windows only".to_string())
     }
 
@@ -365,7 +421,7 @@ pub fn capture_foreground_window() -> Option<TargetWindow> {
     platform::capture_foreground_window()
 }
 
-pub fn inject_text(text: &str, target: Option<&TargetWindow>) -> Result<(), String> {
+pub fn inject_text(text: &str, target: Option<&TargetWindow>) -> Result<bool, String> {
     platform::inject_text(text, target)
 }
 

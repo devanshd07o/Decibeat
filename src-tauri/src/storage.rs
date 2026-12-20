@@ -66,6 +66,7 @@ pub struct UsageStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkspaceData {
+    pub pets: crate::pets::Progress,
     pub next_id: u64,
     pub history: VecDeque<HistoryEntry>,
     pub snippets: Vec<SnippetRule>,
@@ -75,6 +76,7 @@ pub struct WorkspaceData {
 impl Default for WorkspaceData {
     fn default() -> Self {
         Self {
+            pets: Default::default(),
             next_id: 10,
             history: VecDeque::with_capacity(64),
             snippets: Vec::new(),

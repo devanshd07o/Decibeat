@@ -15,6 +15,7 @@ use crate::{tray::TrayMenuState, MAIN_WINDOW_LABEL};
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapPayload {
+    pub catalog: crate::models::Catalog,
     pub app_name: String,
     pub version: String,
     pub os: String,
@@ -28,6 +29,7 @@ pub struct BootstrapPayload {
     pub workspace: WorkspaceSnapshot,
     pub available_gemini_models: Vec<String>,
     pub available_groq_models: Vec<String>,
+    pub available_speech_models: Vec<String>,
     pub available_hotkeys: Vec<String>,
 }
 
@@ -39,6 +41,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> BootstrapPay
         false
     });
     BootstrapPayload {
+        catalog: crate::models::catalog(),
         app_name: pkg.name.clone(),
         version: pkg.version.to_string(),
         os: std::env::consts::OS.to_string(),
@@ -59,6 +62,10 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> BootstrapPay
             .map(|s| (*s).to_string())
             .collect(),
         available_hotkeys: ALLOWED_HOTKEYS.iter().map(|s| (*s).to_string()).collect(),
+        available_speech_models: crate::settings::GROQ_SPEECH_MODELS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     }
 }
 
@@ -71,6 +78,7 @@ pub fn save_settings(
     let prev = state.get_settings();
     let saved = state.update_settings(settings)?;
 
+    overlay::set_pet_size(saved.pet_size);
     if saved.hotkey != prev.hotkey {
         win32_ops::rebind_hotkey(&saved.hotkey);
     }
@@ -98,26 +106,17 @@ pub fn save_settings(
 }
 
 #[tauri::command]
-pub fn save_api_keys(provider: String, raw_keys: String) -> Result<VaultStatus, String> {
-    match provider.as_str() {
-        "gemini" => {
-            vault::save_gemini_keys(&raw_keys)?;
-        }
-        "groq" => {
-            vault::save_groq_keys(&raw_keys)?;
-        }
-        other => return Err(format!("Unsupported provider vault: {other}")),
-    }
+pub fn save_api_keys(
+    provider: crate::models::Provider,
+    raw_keys: String,
+) -> Result<VaultStatus, String> {
+    vault::save_provider(provider, &raw_keys)?;
     Ok(vault::status())
 }
 
 #[tauri::command]
-pub fn clear_api_keys(provider: String) -> Result<VaultStatus, String> {
-    match provider.as_str() {
-        "gemini" => vault::clear_gemini_keys()?,
-        "groq" => vault::clear_groq_keys()?,
-        other => return Err(format!("Unsupported provider vault: {other}")),
-    }
+pub fn clear_api_keys(provider: crate::models::Provider) -> Result<VaultStatus, String> {
+    vault::clear_provider(provider)?;
     Ok(vault::status())
 }
 
@@ -131,11 +130,17 @@ pub async fn test_api_connection(
     match provider.as_str() {
         "gemini" => {
             let (keys, source) = vault::load_gemini_keys_with_source()?;
-            Ok(providers::test_gemini_connection(&client, &keys, source, &cfg.primary_model).await)
+            Ok(
+                providers::test_connection(&client, &keys, source, &cfg.primary_model, &provider)
+                    .await,
+            )
         }
         "groq" => {
             let (keys, source) = vault::load_groq_keys_with_source()?;
-            Ok(providers::test_groq_connection(&client, &keys, source, &cfg.groq_model).await)
+            Ok(
+                providers::test_connection(&client, &keys, source, &cfg.groq_model, &provider)
+                    .await,
+            )
         }
         other => Err(format!("Unsupported provider: {other}")),
     }
@@ -168,6 +173,19 @@ pub fn set_history_dismissed(
     dismissed: bool,
 ) -> Result<WorkspaceSnapshot, String> {
     state.set_history_dismissed(id, dismissed)
+}
+
+#[tauri::command]
+pub fn pet_action(
+    state: State<'_, AppState>,
+    choice: Option<usize>,
+) -> Result<crate::pets::Progress, String> {
+    state.pet_action(choice)
+}
+
+#[tauri::command]
+pub fn delete_capture(state: State<'_, AppState>, id: u64) -> Result<WorkspaceSnapshot, String> {
+    state.delete_capture(id)
 }
 
 #[tauri::command]

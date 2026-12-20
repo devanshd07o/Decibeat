@@ -1,0 +1,40 @@
+{
+  "groq": [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b"
+  ],
+  "gemini": [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash"
+  ],
+  "openrouter": [
+    "openrouter/free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "openai/gpt-5.6-sol"
+  ],
+  "cerebras": [
+    "gpt-oss-120b",
+    "qwen-3.8-27b"
+  ],
+  "mistral": [
+    "mistral-small-latest",
+    "mistral-medium-latest"
+  ],
+  "openai": [
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.5"
+  ],
+  "anthropic": [
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5"
+  ],
+  "xai": [
+    "grok-4.7",
+    "grok-4.6",
+    "grok-4.5"
+  ]
+}

@@ -1,5 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
+import wordmark from "../assets/decibeat-wordmark-ui.png";
 import { PanelLeftIcon } from "./Icons";
 
 function safeWindow() {
@@ -41,7 +42,6 @@ export function TitleBar({
         <button
           type="button"
           className={sidebarOpen ? "tb-btn tb-sidebar tb-sidebar--on" : "tb-btn tb-sidebar"}
-          title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
           aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
           aria-expanded={sidebarOpen}
           onClick={onToggleSidebar}
@@ -49,16 +49,13 @@ export function TitleBar({
           <PanelLeftIcon />
         </button>
         <div className="titlebar-drag" data-tauri-drag-region>
-          <span className="titlebar-title" data-tauri-drag-region>
-            Decibeat
-          </span>
+          <img src={wordmark} alt="Decibeat" className="titlebar-title" draggable={false} />
         </div>
       </div>
       <div className="titlebar-controls">
         <button
           type="button"
           className="tb-btn"
-          title="Minimize"
           aria-label="Minimize window"
           onClick={handleMinimize}
         >
@@ -69,7 +66,6 @@ export function TitleBar({
         <button
           type="button"
           className="tb-btn"
-          title="Maximize or restore"
           aria-label="Maximize or restore window"
           onClick={handleToggleMax}
         >
@@ -80,7 +76,6 @@ export function TitleBar({
         <button
           type="button"
           className="tb-btn tb-btn--close"
-          title="Hide to tray"
           aria-label="Hide window to system tray"
           onClick={handleCloseToTray}
         >

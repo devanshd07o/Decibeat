@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { CheckIcon, CopyIcon, UndoIcon } from "./Icons";
 import { formatClock } from "../lib/format";
 import type { HistoryEntry } from "../types";
@@ -16,6 +17,7 @@ export function TimelineRow({
   onCopy,
   onToggleRaw,
   onToggleDismiss,
+  onDelete,
 }: {
   entry: HistoryEntry;
   copied: boolean;
@@ -24,20 +26,46 @@ export function TimelineRow({
   onCopy: (entry: HistoryEntry) => void;
   onToggleRaw: (id: number) => void;
   onToggleDismiss: (entry: HistoryEntry) => void;
+  onDelete?: (id: number) => Promise<void>;
 }) {
+  const [deleting, setDeleting] = useState<"idle" | "confirm" | "saving">("idle");
+  const deleteAction = onDelete && (deleting === "idle" ? (
+    <button type="button" className="btn-link" onClick={() => setDeleting("confirm")}>
+      Delete
+    </button>
+  ) : (
+    <span className="actions-inline" role="group" aria-label="Delete this dictation permanently?">
+      Delete permanently?
+      <button
+        type="button"
+        className="btn-link"
+        disabled={deleting === "saving"}
+        onClick={async () => {
+          setDeleting("saving");
+          try { await onDelete(entry.id); } finally { setDeleting("idle"); }
+        }}
+      >
+        {deleting === "saving" ? "Deleting…" : "Yes, delete"}
+      </button>
+      <button type="button" className="btn-link" disabled={deleting === "saving"}
+        onClick={() => setDeleting("idle")}>Cancel</button>
+    </span>
+  ));
+
   return (
     <article className={compact ? "note-card note-card--compact" : "note-card"}>
       {entry.dismissed ? (
         <div className="note-dismissed">
-          <span>Transcript dismissed.</span>
+          <span>Dictation dismissed.</span>
           <button
             type="button"
             className="btn-link"
             onClick={() => onToggleDismiss(entry)}
           >
             <UndoIcon />
-            Recover
+            Restore
           </button>
+          {deleteAction}
         </div>
       ) : (
         <>
@@ -47,35 +75,25 @@ export function TimelineRow({
               <span>{formatClock(entry.timestampMs)}</span>
               {entry.targetApp && <span>· {entry.targetApp}</span>}
               {!compact && <span>· {entry.languageLabel}</span>}
-              {!compact && entry.latencyMs > 0 && <span>· {entry.latencyMs} ms</span>}
             </div>
             <p className="note-text">{entry.refinedText}</p>
-            {expandedRaw && <p className="note-raw">Raw: {entry.rawText}</p>}
-            {!compact && (
-              <div className="note-actions-row">
-                {entry.rawText !== entry.refinedText && (
-                  <button
-                    type="button"
-                    className="btn-link"
-                    onClick={() => onToggleRaw(entry.id)}
-                  >
-                    {expandedRaw ? "Hide raw" : "Raw diff"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn-link"
-                  onClick={() => onToggleDismiss(entry)}
-                >
-                  Dismiss
-                </button>
-              </div>
+            {expandedRaw && (
+              <p className="note-raw">{entry.rawText || "No original transcript was saved."}</p>
             )}
+            <div className="note-actions-row">
+              <button type="button" className="btn-link" aria-expanded={expandedRaw}
+                onClick={() => onToggleRaw(entry.id)}>
+                {expandedRaw ? "Hide original" : "Show original"}
+              </button>
+              <button type="button" className="btn-link" data-tip="Hide from Desk. Restore in Captures." onClick={() => onToggleDismiss(entry)}>
+                Dismiss
+              </button>
+              {deleteAction}
+            </div>
           </div>
           <button
             type="button"
             className={copied ? "copy-tile copy-tile--done" : "copy-tile"}
-            title={copied ? "Copied" : "Copy"}
             aria-label={copied ? "Copied" : "Copy transcript"}
             onClick={() => onCopy(entry)}
           >

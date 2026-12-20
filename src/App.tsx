@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -9,7 +10,6 @@ import {
   ClockIcon,
   FileTextIcon,
   GridIcon,
-  PanelLeftIcon,
   ScissorsIcon,
   SettingsIcon,
   ShuffleIcon,
@@ -17,6 +17,13 @@ import {
   WandIcon,
 } from "./components/Icons";
 import { TitleBar } from "./components/TitleBar";
+import { ViewStage } from "./components/ViewStage";
+import { Tooltip } from "./components/Tooltip";
+import wordmark from "./assets/decibeat-wordmark-1x.png";
+import wordmark2x from "./assets/decibeat-wordmark-2x.png";
+import wordmark4x from "./assets/decibeat-wordmark-ui.png";
+import slogan from "./assets/slogan.png";
+import petFaces from "./assets/pets.png";
 import decibeatLogo from "./assets/decibeat-logo.png";
 import { EMPTY_WORKSPACE, formatError } from "./lib/format";
 import { ArchiveView } from "./views/ArchiveView";
@@ -69,57 +76,26 @@ const VALID_VIEWS = new Set<ViewId>([
 ]);
 
 export default function App() {
-  const [view, setView] = useState<ViewId>("studio");
-  const [sidebarPinned, setSidebarPinned] = useState(false);
-  const [sidebarHover, setSidebarHover] = useState(false);
-  const suppressHoverRef = useRef(false);
-  const leaveTimerRef = useRef<number | null>(null);
-  const sidebarOpen = sidebarPinned || sidebarHover;
-
-  const handleToggleSidebar = useCallback(() => {
-    if (leaveTimerRef.current !== null) {
-      window.clearTimeout(leaveTimerRef.current);
-      leaveTimerRef.current = null;
-    }
-    if (sidebarPinned || sidebarHover) {
-      setSidebarPinned(false);
-      setSidebarHover(false);
-      suppressHoverRef.current = true;
-    } else {
-      suppressHoverRef.current = false;
-      setSidebarPinned(true);
-    }
-  }, [sidebarPinned, sidebarHover]);
-
-  const handleSidebarEnter = useCallback(() => {
-    if (leaveTimerRef.current !== null) {
-      window.clearTimeout(leaveTimerRef.current);
-      leaveTimerRef.current = null;
-    }
-    if (!suppressHoverRef.current) {
-      setSidebarHover(true);
+  const [view, setView] = useState<ViewId>(() => (window as Window & {__decibeatView?: ViewId}).__decibeatView ?? "studio");
+  const [pinned, setPinned] = useState<boolean | null>(null);
+  const workspaceRef = useRef<HTMLElement>(null);
+  const toggleSidebar = useCallback(() => {
+    const pane = workspaceRef.current!;
+    const width = pane.getBoundingClientRect().width;
+    flushSync(() => setPinned(open => !open));
+    pane.getAnimations().forEach(a => a.cancel());
+    if (pane.offsetWidth && matchMedia("(min-width:821px) and (prefers-reduced-motion:no-preference)").matches) {
+      pane.animate([{transform: `scaleX(${width / pane.offsetWidth})`}, {transform: "none"}],
+        {duration: 145, easing: "cubic-bezier(.2,.8,.25,1)"});
     }
   }, []);
-
-  const handleSidebarLeave = useCallback(() => {
-    suppressHoverRef.current = false;
-    if (leaveTimerRef.current !== null) {
-      window.clearTimeout(leaveTimerRef.current);
-    }
-    leaveTimerRef.current = window.setTimeout(() => {
-      setSidebarHover(false);
-      leaveTimerRef.current = null;
-    }, 110);
-  }, []);
-
   useEffect(() => {
-    return () => {
-      if (leaveTimerRef.current !== null) {
-        window.clearTimeout(leaveTimerRef.current);
-      }
-    };
-  }, []);
+    if (pinned !== null) return;
+    const timer = setTimeout(toggleSidebar, 1000);
+    return () => clearTimeout(timer);
+  }, [pinned, toggleSidebar]);
 
+  const [assetsReady, setAssetsReady] = useState(false);
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [status, setStatus] = useState<DictationStatus | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot>(EMPTY_WORKSPACE);
@@ -129,7 +105,6 @@ export default function App() {
 
   const [geminiKeyDraft, setGeminiKeyDraft] = useState("");
   const [groqKeyDraft, setGroqKeyDraft] = useState("");
-  const [groqSttDraft, setGroqSttDraft] = useState("");
   const [archiveSearch, setArchiveSearch] = useState("");
   const [archiveLang, setArchiveLang] = useState("all");
   const [dictInput, setDictInput] = useState("");
@@ -156,11 +131,18 @@ export default function App() {
     setSettings(payload.settings);
     setVault(payload.vault);
     setAutostart(payload.autostartEnabled);
-    setGroqSttDraft(payload.settings.groqSttModel);
   }, []);
 
   useEffect(() => {
     let active = true;
+    const images = [slogan, petFaces, wordmark, decibeatLogo].map(src => {
+      const img = new Image();
+      img.src = src;
+      return img.decode();
+    });
+    void Promise.allSettled([...images, document.fonts.ready]).then(() => {
+      if (active) setAssetsReady(true);
+    });
     invoke<BootstrapPayload>("get_bootstrap")
       .then((payload) => {
         if (active) applyBootstrap(payload);
@@ -175,7 +157,9 @@ export default function App() {
     const unlistenWorkspace = listen<WorkspaceSnapshot>(
       "decibeat://workspace",
       (event) => {
-        if (active) setWorkspace(event.payload);
+        if (!active) return;
+        setWorkspace(event.payload);
+        if (event.payload.history[0]?.pasted) flashNotice("Yes! Pasted.");
       },
     );
     const unlistenNavigate = listen<string>("decibeat://navigate", (event) => {
@@ -215,6 +199,8 @@ export default function App() {
     async (patch: Partial<AppSettings>, notice?: string) => {
       if (!settings) return;
       const next = { ...settings, ...patch };
+      if (patch.primaryModel || patch.fallbackModel) setGeminiTest(null);
+      if (patch.groqModel || patch.groqFallbackModel) setGroqTest(null);
       setUiError(null);
       setBusy("settings");
       try {
@@ -268,7 +254,7 @@ export default function App() {
       try {
         const updated = await invoke<VaultStatus>("clear_api_keys", { provider });
         setVault(updated);
-        flashNotice(`Cleared ${provider === "groq" ? "Groq" : "Gemini"} vault key(s).`);
+        flashNotice(`Removed saved ${provider === "groq" ? "Groq" : "Gemini"} keys.`);
       } catch (err) {
         setUiError(formatError(err));
       } finally {
@@ -315,6 +301,18 @@ export default function App() {
       setUiError(formatError(err));
     }
   }, []);
+
+  const handleDeleteCapture = useCallback(async (id: number) => {
+    setUiError(null);
+    try {
+      const snapshot = await invoke<WorkspaceSnapshot>("delete_capture", { id });
+      setWorkspace(snapshot);
+      setExpandedRawId((current) => current === id ? null : current);
+      flashNotice("Dictation deleted.");
+    } catch (err) {
+      setUiError(formatError(err));
+    }
+  }, [flashNotice]);
 
   const handleExport = useCallback(() => {
     const active = workspace.history.filter((h) => !h.dismissed);
@@ -367,7 +365,7 @@ export default function App() {
       setWorkspace(snap);
       setSnipTrigger("");
       setSnipExpansion("");
-      flashNotice("Snippet added.");
+      flashNotice("Macro added.");
     } catch (err) {
       setUiError(formatError(err));
     }
@@ -387,7 +385,7 @@ export default function App() {
       setStyleName("");
       setStyleKeywords("");
       setStyleInstruction("");
-      flashNotice("Style profile added.");
+      flashNotice("Tone added.");
     } catch (err) {
       setUiError(formatError(err));
     }
@@ -426,50 +424,46 @@ export default function App() {
 
   const phase = status?.phase ?? "idle";
   const activeError = uiError ?? status?.lastError ?? null;
-  const anyReady =
+  const speechReady =
     Boolean(vault?.gemini.configured) ||
     (Boolean(settings?.groqEnabled) &&
       Boolean(vault?.groq.configured) &&
       Boolean(settings?.groqSttModel.trim()));
+  const writer = settings?.writer;
+  const anyReady = writer
+    ? Boolean(vault?.[writer.provider]?.configured && (writer.useProviderAudio || speechReady))
+    : speechReady;
 
   return (
     <div className="window-root">
       <TitleBar
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={handleToggleSidebar}
+        sidebarOpen={!!pinned}
+        onToggleSidebar={toggleSidebar}
         onError={(msg) => setUiError(msg)}
       />
+      <div className="shell-scroll">
       <div
-        className={sidebarOpen ? "app-shell app-shell--open" : "app-shell"}
+        className={pinned ? "app-shell app-shell--open" : "app-shell"}
       >
         <aside
-          className={sidebarOpen ? "sidebar sidebar--open" : "sidebar sidebar--collapsed"}
+          className={pinned ? "sidebar sidebar--open" : "sidebar sidebar--collapsed"}
           aria-label="Workspace navigation"
-          onMouseEnter={handleSidebarEnter}
-          onMouseLeave={handleSidebarLeave}
         >
         <div className="sidebar-top">
-          <div className="brand-row">
-            <div className="brand">
-              <img
-                src={decibeatLogo}
-                alt="Decibeat"
-                width={28}
-                height={28}
-                className="brand-logo"
-              />
-              <span className="brand-wordmark side-label-text">Decibeat</span>
-            </div>
-            <button
-              type="button"
-              className={sidebarPinned ? "pin-btn pin-btn--active" : "pin-btn"}
-              title={sidebarPinned ? "Collapse sidebar" : "Keep sidebar open"}
-              aria-label={sidebarPinned ? "Collapse sidebar" : "Keep sidebar open"}
-              aria-pressed={sidebarPinned}
-              onClick={handleToggleSidebar}
-            >
-              <PanelLeftIcon />
-            </button>
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              <img src={decibeatLogo} alt="" width={34} height={34} className="brand-logo" />
+              <svg viewBox="0 0 40 40" fill="none" className="brand-spark">
+                <path d="M12 1q0 7 7 7-7 0-7 7 0-7-7-7 7 0 7-7Z" fill="var(--teal-bright)" />
+                <path d="M31 24q0 5 5 5-5 0-5 5 0-5-5-5 5 0 5-5Z" fill="var(--aqua)" />
+              </svg>
+            </span>
+            <img
+              src={wordmark}
+              srcSet={`${wordmark} 1x, ${wordmark2x} 2x, ${wordmark4x} 4x`}
+              alt="Decibeat"
+              className="brand-wordmark side-label-text"
+            />
           </div>
 
           <nav className="side-nav" aria-label="Primary sections">
@@ -477,7 +471,6 @@ export default function App() {
               <button
                 key={id}
                 type="button"
-                title={label}
                 aria-label={label}
                 data-tip={label}
                 className={view === id ? "side-btn side-btn--active" : "side-btn"}
@@ -497,9 +490,9 @@ export default function App() {
                 <button
                   key={id}
                   type="button"
-                  title={label}
                   aria-label={label}
                   data-tip={label}
+                  aria-current={view === id ? "page" : undefined}
                   className={
                     view === id
                       ? "side-btn side-btn--future side-btn--active"
@@ -520,7 +513,6 @@ export default function App() {
           <div className="side-rule" aria-hidden="true" />
           <button
             type="button"
-            title="Preferences"
             aria-label="Preferences"
             data-tip="Preferences"
             className={view === "engine" ? "side-btn side-btn--active" : "side-btn"}
@@ -533,12 +525,20 @@ export default function App() {
         </div>
       </aside>
 
-      <main className="workspace">
-        <div key={view} className="view-stage">
-        {!anyReady && view === "studio" && (
+      <main className="workspace" ref={workspaceRef}>
+        {(!data || !assetsReady) && !uiError ? (
+          <div className="skeleton" role="status" aria-busy="true" aria-label="Loading Decibeat">
+            <div><i /><i /><i /><i /></div><div><i /><i /><i /></div>
+          </div>
+        ) : <ViewStage key={view} transition={settings?.transitionStyle}>
+        {data && !anyReady && view === "studio" && (
           <div className="callout callout--warn" role="status">
             <span className="callout-text">
-              Add a Gemini or Groq key in Preferences to activate dictation.
+              {writer && !vault?.[writer.provider]?.configured
+                ? "Connect your writing service or switch back to Automatic."
+                : vault?.groq.configured
+                ? "Turn on Groq and choose Whisper under Model choices, or connect Gemini."
+                : "Connect Gemini or Groq in Preferences to start dictating."}
             </span>
             <button
               type="button"
@@ -564,7 +564,7 @@ export default function App() {
                   onClick={() => void invoke("retry_last_dictation")}
                 >
                   <UndoIcon />
-                  Retry Last
+                  Try again
                 </button>
                 <button
                   type="button"
@@ -579,7 +579,7 @@ export default function App() {
         )}
 
         {uiNotice && (
-          <div className="callout callout--ok" role="status">
+          <div className="callout callout--ok toast" role="status">
             <span className="callout-text">
               <CheckIcon />
               {uiNotice}
@@ -587,7 +587,7 @@ export default function App() {
           </div>
         )}
 
-        {view === "studio" && (
+        {data && view === "studio" && (
           <StudioView
             phase={phase}
             anyReady={anyReady}
@@ -595,6 +595,7 @@ export default function App() {
             status={status}
             settings={settings}
             workspace={workspace}
+            onPets={pets => setWorkspace(w => ({ ...w, pets }))}
             busy={busy}
             copiedId={copiedId}
             expandedRawId={expandedRawId}
@@ -624,6 +625,7 @@ export default function App() {
             onSearchChange={setArchiveSearch}
             onLangChange={setArchiveLang}
             onExport={handleExport}
+            onDelete={handleDeleteCapture}
             onCopy={(entry) => void handleCopy(entry)}
             onToggleRaw={(id) =>
               setExpandedRawId((curr) => (curr === id ? null : id))
@@ -691,18 +693,17 @@ export default function App() {
         {view === "engine" && settings && (
           <EngineView
             data={data}
+            onVaultChange={setVault}
             settings={settings}
             vault={vault}
             autostart={autostart}
             groqKeyDraft={groqKeyDraft}
             geminiKeyDraft={geminiKeyDraft}
-            groqSttDraft={groqSttDraft}
             busy={busy}
             groqTest={groqTest}
             geminiTest={geminiTest}
             onGroqKeyChange={setGroqKeyDraft}
             onGeminiKeyChange={setGeminiKeyDraft}
-            onGroqSttChange={setGroqSttDraft}
             onPersistSettings={(patch, notice) => void persistSettings(patch, notice)}
             onSaveKeys={(provider, raw) => void handleSaveKeys(provider, raw)}
             onClearKeys={(provider) => void handleClearKeys(provider)}
@@ -712,7 +713,7 @@ export default function App() {
               void invoke<WorkspaceSnapshot>("clear_history", { dismissedOnly: true })
                 .then((snap) => {
                   setWorkspace(snap);
-                  flashNotice("Purged dismissed items.");
+                  flashNotice("Deleted dismissed captures.");
                 })
                 .catch((e) => setUiError(formatError(e)))
             }
@@ -720,7 +721,7 @@ export default function App() {
               void invoke<WorkspaceSnapshot>("clear_history", { dismissedOnly: false })
                 .then((snap) => {
                   setWorkspace(snap);
-                  flashNotice("Cleared entire archive.");
+                  flashNotice("Deleted all captures.");
                 })
                 .catch((e) => setUiError(formatError(e)))
             }
@@ -730,9 +731,11 @@ export default function App() {
             onQuit={() => void invoke("quit_app")}
           />
         )}
-        </div>
+        </ViewStage>}
       </main>
       </div>
+      </div>
+      <Tooltip key={view} />
     </div>
   );
 }

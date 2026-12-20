@@ -10,19 +10,14 @@ pub const DEFAULT_GROQ_FALLBACK_MODEL: &str = "openai/gpt-oss-120b";
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
 
 pub const ALLOWED_GEMINI_MODELS: &[&str] = &[
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    DEFAULT_PRIMARY_MODEL,
+    DEFAULT_FALLBACK_MODEL,
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-4-argon",
 ];
 
-/// Strictly matches C:\Users\devan\.gemini\ai_models_registry.json Groq entries.
-pub const ALLOWED_GROQ_MODELS: &[&str] = &[
-    "openai/gpt-oss-20b",
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-safeguard-20b",
-];
+pub const ALLOWED_GROQ_MODELS: &[&str] = &[DEFAULT_GROQ_MODEL, DEFAULT_GROQ_FALLBACK_MODEL];
+pub const GROQ_SPEECH_MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
 
 pub const ALLOWED_HOTKEYS: &[&str] = &[
     "Ctrl+Shift+Space",
@@ -88,9 +83,22 @@ pub enum HandleEdge {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionStyle {
+    SeaGlassSwell,
+    EdgeMorph,
+    Subtle,
+    #[default]
+    #[serde(other)]
+    NibFlow,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    pub writer: Option<crate::models::Writer>,
+    pub transition_style: TransitionStyle,
     pub language_mode: LanguageMode,
     pub primary_model: String,
     pub fallback_model: String,
@@ -103,6 +111,7 @@ pub struct AppSettings {
     pub dictionary: Vec<String>,
     pub auto_paste: bool,
     pub overlay_enabled: bool,
+    pub pet_size: u8,
     pub handle_style: HandleStyle,
     pub handle_edge: HandleEdge,
     pub auto_hide_fullscreen: bool,
@@ -113,6 +122,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            writer: None,
+            transition_style: TransitionStyle::default(),
             language_mode: LanguageMode::HinglishRoman,
             primary_model: DEFAULT_PRIMARY_MODEL.to_string(),
             fallback_model: DEFAULT_FALLBACK_MODEL.to_string(),
@@ -124,6 +135,7 @@ impl Default for AppSettings {
             dictionary: Vec::new(),
             auto_paste: true,
             overlay_enabled: true,
+            pet_size: 76,
             handle_style: HandleStyle::Bump,
             handle_edge: HandleEdge::Top,
             auto_hide_fullscreen: true,
@@ -135,6 +147,9 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn sanitize(mut self) -> Self {
+        if self.pet_size != 0 {
+            self.pet_size = self.pet_size.clamp(56, 104);
+        }
         if !ALLOWED_GEMINI_MODELS.contains(&self.primary_model.as_str()) {
             self.primary_model = DEFAULT_PRIMARY_MODEL.to_string();
         }
@@ -147,7 +162,26 @@ impl AppSettings {
         if !ALLOWED_GROQ_MODELS.contains(&self.groq_fallback_model.as_str()) {
             self.groq_fallback_model = DEFAULT_GROQ_FALLBACK_MODEL.to_string();
         }
-        self.groq_stt_model = self.groq_stt_model.trim().chars().take(80).collect();
+        self.groq_stt_model = self.groq_stt_model.trim().to_string();
+        if !GROQ_SPEECH_MODELS.contains(&self.groq_stt_model.as_str()) {
+            self.groq_stt_model.clear();
+        }
+        if self.primary_model == self.fallback_model {
+            self.fallback_model = if self.primary_model == DEFAULT_PRIMARY_MODEL {
+                DEFAULT_FALLBACK_MODEL
+            } else {
+                DEFAULT_PRIMARY_MODEL
+            }
+            .to_string();
+        }
+        if self.groq_model == self.groq_fallback_model {
+            self.groq_fallback_model = if self.groq_model == DEFAULT_GROQ_MODEL {
+                DEFAULT_GROQ_FALLBACK_MODEL
+            } else {
+                DEFAULT_GROQ_MODEL
+            }
+            .to_string();
+        }
         if !ALLOWED_HOTKEYS.contains(&self.hotkey.as_str()) {
             self.hotkey = DEFAULT_HOTKEY.to_string();
         }
@@ -207,6 +241,61 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_unknown_transition_preserves_existing_preferences() {
+        for raw in [
+            r#"{"hotkey":"F8"}"#,
+            r#"{"hotkey":"F8","transitionStyle":"future_style"}"#,
+        ] {
+            let settings = serde_json::from_str::<AppSettings>(raw).unwrap().sanitize();
+            assert_eq!(settings.transition_style, TransitionStyle::NibFlow);
+            assert_eq!(settings.hotkey, "F8");
+        }
+    }
+
+    #[test]
+    fn transition_styles_round_trip_through_settings() {
+        for (style, value) in [
+            (TransitionStyle::NibFlow, "nib_flow"),
+            (TransitionStyle::SeaGlassSwell, "sea_glass_swell"),
+            (TransitionStyle::EdgeMorph, "edge_morph"),
+            (TransitionStyle::Subtle, "subtle"),
+        ] {
+            let settings = AppSettings {
+                transition_style: style,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_value(settings).unwrap();
+            assert_eq!(json["transitionStyle"], value);
+            let saved = serde_json::from_value::<AppSettings>(json).unwrap();
+            assert_eq!(saved.sanitize().transition_style, style);
+        }
+    }
+
+    #[test]
+    fn model_choices_are_distinct_and_match_their_task() {
+        let settings = AppSettings {
+            primary_model: "gemini-4-argon".into(),
+            fallback_model: DEFAULT_PRIMARY_MODEL.into(),
+            groq_model: DEFAULT_GROQ_FALLBACK_MODEL.into(),
+            groq_fallback_model: "openai/gpt-oss-safeguard-20b".into(),
+            groq_stt_model: DEFAULT_GROQ_MODEL.into(),
+            ..AppSettings::default()
+        }
+        .sanitize();
+        assert_eq!(settings.primary_model, DEFAULT_PRIMARY_MODEL);
+        assert_eq!(settings.fallback_model, DEFAULT_FALLBACK_MODEL);
+        assert_eq!(settings.groq_fallback_model, DEFAULT_GROQ_MODEL);
+        assert!(settings.groq_stt_model.is_empty());
+        for model in GROQ_SPEECH_MODELS {
+            let cfg = AppSettings {
+                groq_stt_model: model.to_string(),
+                ..AppSettings::default()
+            };
+            assert_eq!(cfg.sanitize().groq_stt_model, *model);
+        }
+    }
 
     #[test]
     fn sanitize_rejects_unknown_models_and_hotkeys() {

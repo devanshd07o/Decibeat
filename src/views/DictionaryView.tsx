@@ -32,8 +32,7 @@ export function DictionaryView({
         <div>
           <h1 className="view-title">Lexicon</h1>
           <p className="view-sub">
-            Proper nouns, technical terms, and brand spellings preserved verbatim
-            during Hinglish and English refinement.
+            Teach Decibeat how to spell names and words you use often.
           </p>
         </div>
       </div>
@@ -48,7 +47,7 @@ export function DictionaryView({
             onKeyDown={(e) => {
               if (e.key === "Enter") onAdd();
             }}
-            placeholder="Add word(s) — e.g. Decibeat, Bengaluru, Groq, Tauri"
+            placeholder="Add words, separated by commas"
           />
           <button
             type="button"
@@ -57,7 +56,7 @@ export function DictionaryView({
             onClick={onAdd}
           >
             <PlusIcon />
-            Add Term
+            Add words
           </button>
         </div>
 
@@ -80,8 +79,7 @@ export function DictionaryView({
       {filtered.length === 0 ? (
         <div className="timeline">
           <p className="empty-state">
-            Your dictionary is empty. Add names, acronyms, or domain terms you
-            dictate frequently.
+            {words.length ? "No matching words." : "Try adding your name or company."}
           </p>
         </div>
       ) : (

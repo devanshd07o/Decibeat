@@ -1,3 +1,4 @@
+import { VoiceWave } from "./VoiceWave";
 import { MicIcon, SquareIcon, XIcon } from "./Icons";
 import { formatDuration } from "../lib/format";
 import type { DictationPhase, LanguageMode } from "../types";
@@ -32,26 +33,19 @@ export function AcousticStage({
   onCancelDictation: () => void;
   onSelectLanguage: (mode: LanguageMode) => void;
 }) {
-  const amp =
-    phase === "recording"
-      ? 1 + Math.min(audioLevel * 2.2, 0.9)
-      : phase === "refining"
-        ? 0.72
-        : 1;
-
   const heading =
     phase === "recording"
       ? `Listening · ${formatDuration(recordSeconds * 1000)}`
       : phase === "refining"
-        ? "Polishing…"
+        ? "Preparing your text…"
         : activeStyleName
-          ? `Acoustic Stage · ${activeStyleName}`
-          : "Acoustic Stage";
+          ? `Dictation · ${activeStyleName}`
+          : "Dictation";
 
   return (
     <section
       className={phase === "recording" ? "stage-card stage-card--live" : "stage-card"}
-      aria-label="Acoustic Stage"
+      aria-label="Dictation"
     >
       <div className="stage-head">
         <span className="stage-title">{heading}</span>
@@ -69,64 +63,7 @@ export function AcousticStage({
         )}
       </div>
 
-      <div
-        className="ribbon-wrap"
-        aria-hidden="true"
-        style={{ transform: `scaleY(${amp.toFixed(2)})` }}
-      >
-        <svg viewBox="0 0 460 116" preserveAspectRatio="none">
-          <defs>
-            <linearGradient id="db-wave-main" x1="0" y1="0" x2="1" y2="0">
-              <stop offset="0%" stopColor="var(--teal)" stopOpacity="0" />
-              <stop offset="28%" stopColor="var(--teal)" stopOpacity="0.92" />
-              <stop offset="68%" stopColor="var(--aqua)" stopOpacity="0.88" />
-              <stop offset="100%" stopColor="var(--teal-bright)" stopOpacity="0" />
-            </linearGradient>
-            <linearGradient id="db-wave-soft" x1="0" y1="0" x2="1" y2="0">
-              <stop offset="0%" stopColor="var(--aqua)" stopOpacity="0" />
-              <stop offset="50%" stopColor="var(--teal-bright)" stopOpacity="0.34" />
-              <stop offset="100%" stopColor="var(--teal)" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-          <path
-            className="ribbon-c"
-            d="M-24 58 C 56 12, 138 104, 224 58 S 362 16, 484 58"
-            fill="none"
-            stroke="url(#db-wave-soft)"
-            strokeWidth="16"
-            opacity="0.28"
-          />
-          <path
-            className="ribbon-c"
-            d="M-24 58 C 56 12, 138 104, 224 58 S 362 16, 484 58"
-            fill="none"
-            stroke="url(#db-wave-soft)"
-            strokeWidth="2.2"
-          />
-          <path
-            className="ribbon-b"
-            d="M-24 58 C 70 96, 150 18, 240 58 S 376 102, 484 58"
-            fill="none"
-            stroke="url(#db-wave-soft)"
-            strokeWidth="2.8"
-          />
-          <path
-            className="ribbon-b"
-            d="M-24 58 C 70 84, 150 30, 240 58 S 376 90, 484 58"
-            fill="none"
-            stroke="url(#db-wave-soft)"
-            strokeWidth="1.5"
-          />
-          <path
-            className="ribbon-a"
-            d="M-24 58 C 80 12, 166 106, 250 58 S 384 16, 484 58"
-            fill="none"
-            stroke="url(#db-wave-main)"
-            strokeWidth="3.6"
-            strokeLinecap="round"
-          />
-        </svg>
-      </div>
+      <VoiceWave level={audioLevel} recording={phase === "recording"} />
 
       <div className="stage-cta-row">
         <div className="stage-btn-group">
@@ -140,7 +77,7 @@ export function AcousticStage({
             {phase === "recording"
               ? "Stop & Paste"
               : phase === "refining"
-                ? "Refining…"
+                ? "Please wait…"
                 : "Start Dictation"}
           </button>
           {phase === "recording" && (

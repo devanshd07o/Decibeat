@@ -44,6 +44,7 @@ pub struct DictationStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceSnapshot {
+    pub pets: crate::pets::Progress,
     pub history: Vec<HistoryEntry>,
     pub snippets: Vec<SnippetRule>,
     pub styles: Vec<AppStyleProfile>,
@@ -83,13 +84,16 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        let mut workspace = storage::load_workspace();
+        workspace.pets.import_days(&workspace.history);
+        workspace.pets.sync();
         Self {
             started_at: Instant::now(),
             quit_requested: AtomicBool::new(false),
             meter: AudioMeter::new(),
             http_client: providers::build_shared_client(),
             settings: Mutex::new(settings::load_settings()),
-            workspace: Mutex::new(storage::load_workspace()),
+            workspace: Mutex::new(workspace),
             active: Mutex::new(None),
             last_failed_audio: Mutex::new(None),
             phase: Mutex::new(DictationPhase::Idle),
@@ -114,6 +118,9 @@ impl AppState {
     }
 
     pub fn update_settings(&self, updated: AppSettings) -> Result<AppSettings, String> {
+        if let Some(writer) = &updated.writer {
+            writer.validate()?;
+        }
         let clean = updated.sanitize();
         settings::save_settings(&clean)?;
         if let Ok(mut guard) = self.settings.lock() {
@@ -197,12 +204,14 @@ impl AppState {
     pub fn workspace_snapshot(&self) -> WorkspaceSnapshot {
         match self.workspace.lock() {
             Ok(g) => WorkspaceSnapshot {
+                pets: g.pets.clone(),
                 stats: storage::compute_stats(&g.history),
                 history: g.history.iter().cloned().collect(),
                 snippets: g.snippets.clone(),
                 styles: g.styles.clone(),
             },
             Err(_) => WorkspaceSnapshot {
+                pets: Default::default(),
                 history: Vec::new(),
                 snippets: Vec::new(),
                 styles: Vec::new(),
@@ -225,9 +234,14 @@ impl AppState {
             .workspace
             .lock()
             .map_err(|_| "Workspace lock poisoned".to_string())?;
-        f(&mut guard);
-        storage::save_workspace(&guard)?;
+        let mut next = guard.clone();
+        f(&mut next);
+
+        storage::save_workspace(&next)?;
+        next.pets.sync();
+        *guard = next;
         Ok(WorkspaceSnapshot {
+            pets: guard.pets.clone(),
             stats: storage::compute_stats(&guard.history),
             history: guard.history.iter().cloned().collect(),
             snippets: guard.snippets.clone(),
@@ -245,6 +259,22 @@ impl AppState {
                 entry.dismissed = dismissed;
             }
         })
+    }
+
+    pub fn pet_action(&self, choice: Option<usize>) -> Result<crate::pets::Progress, String> {
+        let mut data = self.workspace.lock().map_err(|_| "Workspace busy")?;
+        let previous = data.pets.clone();
+        data.pets.play(choice, unix_timestamp_ms())?;
+        if let Err(err) = storage::save_workspace(&data) {
+            data.pets = previous;
+            return Err(err);
+        }
+        data.pets.sync();
+        Ok(data.pets.clone())
+    }
+
+    pub fn delete_capture(&self, id: u64) -> Result<WorkspaceSnapshot, String> {
+        self.mutate_workspace(|w| w.history.retain(|entry| entry.id != id))
     }
 
     pub fn clear_history(&self, dismissed_only: bool) -> Result<WorkspaceSnapshot, String> {
@@ -265,7 +295,7 @@ impl AppState {
         let trig = trigger.trim().to_string();
         let exp = expansion.trim().to_string();
         if trig.is_empty() || exp.is_empty() {
-            return Err("Both trigger phrase and replacement text are required.".to_string());
+            return Err("Enter what you say and what to type.".to_string());
         }
         self.mutate_workspace(|w| {
             let id = w.next_id;
@@ -294,7 +324,7 @@ impl AppState {
         let kw = app_keywords.trim().to_string();
         let ins = instruction.trim().to_string();
         if nm.is_empty() || kw.is_empty() || ins.is_empty() {
-            return Err("Style name, app keywords, and instruction are all required.".to_string());
+            return Err("Enter a tone name, apps and writing instructions.".to_string());
         }
         self.mutate_workspace(|w| {
             if let Some(existing_id) = id {
@@ -338,7 +368,7 @@ impl Default for AppState {
     }
 }
 
-fn unix_timestamp_ms() -> u64 {
+pub(crate) fn unix_timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -380,11 +410,15 @@ pub fn start_dictation(app: &AppHandle) -> Result<(), String> {
     let (groq_keys, _) = vault::load_groq_keys_with_source().unwrap_or_default();
     let cfg = state.get_settings();
     let has_groq_stt = cfg.groq_enabled && !groq_keys.is_empty() && !cfg.groq_stt_model.is_empty();
-    if gemini_keys.is_empty() && !has_groq_stt {
-        return Err(
-            "Add a Gemini API key (or Groq key + STT model) in Engine settings before recording."
-                .to_string(),
-        );
+    if let Some(writer) = &cfg.writer {
+        writer.validate()?;
+        writer.provider.keys()?;
+    }
+    if gemini_keys.is_empty()
+        && !has_groq_stt
+        && !cfg.writer.as_ref().is_some_and(|w| w.use_provider_audio)
+    {
+        return Err("Connect Gemini or choose a Groq speech model in Preferences.".to_string());
     }
 
     if state
@@ -571,6 +605,7 @@ async fn process_audio_payload(
         &cfg.groq_model,
         &cfg.groq_fallback_model,
         &cfg.groq_stt_model,
+        cfg.writer.as_ref(),
         &cfg.language_mode,
         &cfg.dictionary,
         payload.style_instruction.as_deref(),
@@ -600,7 +635,7 @@ async fn process_audio_payload(
                 })
                 .await;
                 match paste_res {
-                    Ok(Ok(())) => pasted = true,
+                    Ok(Ok(confirmed)) => pasted = confirmed,
                     Ok(Err(err)) => eprintln!("[decibeat] Paste warning: {err}"),
                     Err(err) => eprintln!("[decibeat] Paste task join error: {err}"),
                 }
@@ -619,6 +654,7 @@ async fn process_audio_payload(
                 if w.history.len() >= MAX_HISTORY_ITEMS {
                     w.history.pop_back();
                 }
+                w.pets.earn(unix_timestamp_ms(), false);
                 w.history.push_front(HistoryEntry {
                     id,
                     timestamp_ms: unix_timestamp_ms(),
@@ -636,7 +672,11 @@ async fn process_audio_payload(
             });
 
             st.set_phase(DictationPhase::Idle, None);
-            overlay::set_mode(OverlayMode::Done);
+            overlay::set_mode(if pasted {
+                OverlayMode::Done
+            } else {
+                OverlayMode::Idle
+            });
             emit_status(&app);
             match snap_res {
                 Ok(snap) => emit_workspace(&app, snap),

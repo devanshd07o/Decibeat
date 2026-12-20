@@ -24,34 +24,19 @@ export const EMPTY_WORKSPACE: WorkspaceSnapshot = {
   },
 };
 
-export function groqModelLabel(id: string): string {
-  switch (id) {
-    case "openai/gpt-oss-20b":
-      return "openai/gpt-oss-20b (~1000 t/s · Free)";
-    case "openai/gpt-oss-120b":
-      return "openai/gpt-oss-120b (~500 t/s · Free)";
-    case "openai/gpt-oss-safeguard-20b":
-      return "openai/gpt-oss-safeguard-20b (Free)";
-    default:
-      return id;
-  }
-}
+const MODEL_LABELS: Record<string, string> = {
+  "openai/gpt-oss-20b": "GPT-OSS 20B",
+  "openai/gpt-oss-120b": "GPT-OSS 120B",
+  "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+  "gemini-3.1-flash-lite": "Gemini 3.1 Flash-Lite",
+  "gemini-3.8-flash": "Gemini 3.8 Flash",
+  "gemini-3.6-flash": "Gemini 3.6 Flash",
+  "whisper-large-v3-turbo": "Groq · Whisper Turbo",
+  "whisper-large-v3": "Groq · Whisper Large v3",
+};
 
-export function geminiModelLabel(id: string): string {
-  switch (id) {
-    case "gemini-3.5-flash-lite":
-      return "gemini-3.5-flash-lite (Fast · ~1.4s)";
-    case "gemini-3.1-flash-lite":
-      return "gemini-3.1-flash-lite (Fast · ~1.8s)";
-    case "gemini-3.8-flash":
-      return "gemini-3.8-flash (Slow / reasoning)";
-    case "gemini-3.6-flash":
-      return "gemini-3.6-flash (Slower fallback)";
-    case "gemini-4-argon":
-      return "gemini-4-argon (Paid flagship)";
-    default:
-      return id;
-  }
+export function modelLabel(id: string): string {
+  return MODEL_LABELS[id] ?? id;
 }
 
 export function formatDuration(ms: number): string {

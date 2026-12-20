@@ -1,0 +1,156 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { XIcon } from "./Icons";
+import type { HistoryEntry, PetProgress } from "../types";
+
+const names = ["Tempo", "Lyra", "Riff", "Orion", "Zenith"];
+const ranks = ["Rookie", "Scout", "Pilot", "Guardian", "Legend"];
+const goals = [0, 30, 90, 180, 300];
+const perks = ["", "Copy latest", "Copy original", "Copy last 3", "Copy today"];
+
+const day = 86400000;
+const calendarDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+function localDay(ms: number) {
+  const d = new Date(ms);
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / day;
+}
+
+function avatar(i: number) {
+  return <span className="pet-face" style={{ backgroundPositionX: `${25 * i}%` }} />;
+}
+
+export function PetClub({ progress, history, enabled, onEnable, onChange }: {
+  progress: PetProgress;
+  history: HistoryEntry[];
+  enabled: boolean;
+  onEnable: () => void;
+  onChange: (p: PetProgress) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const { xp, selected, until } = progress;
+  const [now, setNow] = useState(Date.now);
+  const [message, say] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [beat, play] = useState<"Play a beat" | "Wait…" | "Tap!">("Play a beat");
+  const today = localDay(now);
+  const days = new Set((progress.days ?? []).filter(d => d > today - 30 && d <= today));
+  const goal = until[4] ? 7 : 15;
+  const start = until[4] ? localDay(until[4] - 30 * day) : today - 30;
+  const count = [...days].filter(d => d > start).length;
+  const renewed = start > today;
+  const level = until[4] ? 5 : Math.min(4, goals.filter(goal => xp >= goal).length);
+  const next = goals[level];
+  const remaining = Math.max(0, goal - count);
+  const target = renewed ? "Zenith renewed" : !remaining ? "Zenith unlocked" :
+    `${remaining} more ${remaining === 1 ? "day" : "days"} to ${until[4] ? "renew " : ""}Zenith`;
+  const available = (i: number) => !i || until[i] > now;
+  const pet = available(selected) ? selected : 0;
+
+  useEffect(() => {
+    const tomorrow = new Date(now).setHours(24,0,0,0);
+    const next = Math.min(tomorrow, ...until.filter(end => end > now));
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(next - Date.now(), 2e9));
+    return () => clearTimeout(timer);
+  }, [now, until]);
+
+  async function update(choice: number | null) {
+    setBusy(true);
+    try {
+      const result = await invoke<PetProgress>("pet_action", { choice });
+      onChange(result);
+      setNow(Date.now());
+      say(choice === null ? `On beat! +${result.xp - xp} XP` : `${names[choice]} selected.`);
+    } catch (e) { say(String(e)); }
+    finally { setBusy(false); }
+  }
+
+  useEffect(() => {
+    if (beat === "Play a beat") return;
+    const wait = beat === "Wait…";
+    const timer = setTimeout(() => {
+      play(wait ? "Tap!" : "Play a beat");
+      if (!wait) say("Missed it. Try again!");
+    }, wait ? 800 + Math.random() * 1200 : 550);
+    return () => clearTimeout(timer);
+  }, [beat]);
+
+  function tap() {
+    if (beat === "Play a beat") {
+      play("Wait…");
+      say("Tap when the button turns teal.");
+    } else {
+      play("Play a beat");
+      if (beat === "Tap!") void update(null);
+      else say("Too soon. Try again!");
+    }
+  }
+
+  async function copy(i: number) {
+    const notes = history.filter(h => !h.dismissed);
+    const text = i === 2 ? notes[0]?.rawText : (i === 4
+      ? notes.filter(h => h.timestampMs >= new Date().setHours(0, 0, 0, 0))
+      : notes.slice(0, i === 3 ? 3 : 1)).map(h => h.refinedText).join("\n\n");
+    if (!text) return say("No matching dictations.");
+    try { await navigator.clipboard.writeText(text); say("Copied."); }
+    catch { say("Couldn't copy. Try again."); }
+  }
+
+  return (
+    <>
+      <button className="pet-club" aria-haspopup="dialog" onClick={() => dialog.current?.showModal()}>
+        <span className="pet-summary">
+          {avatar(pet)}
+          <span className="pet-progress">
+            <strong>{names[pet]} <small>Level {level} · {ranks[level-1]}</small></strong>
+            <span className="pet-track"><span style={{width: `${Math.min(100, xp / (next || xp) * 100)}%`}} /></span>
+            <small><b>{xp} XP</b>{next && xp < next ? ` · ${next-xp} to ${names[level]}` : " · " + target}</small>
+          </span>
+          <span className="pet-open">Pets & play ›</span>
+        </span>
+        <span className="month-head">Monthly streak <b>{days.size} / 30 days</b></span>
+        <span className="month-grid" aria-label="Last 30 days">
+          {Array.from({length:30}, (_,i) => {
+            const date = today - 29 + i;
+            const label = calendarDate.format(date * day);
+            return <span key={date} data-active={days.has(date)} data-tip={`${label} · ${days.has(date) ? "Active" : "Rest"}`} />;
+          })}
+        </span>
+        <span className="month-foot">{target} · {days.has(today) ? "Today complete" : "+15 XP today"}</span>
+        <span className="pet-trail">
+          {names.map((name,i) => <span key={name} data-open={available(i)} aria-current={i === pet}
+            data-tip={available(i) ? (i === pet ? "Selected" : "Unlocked") : i === 4 ? target : xp < goals[i] ? `${goals[i]-xp} XP to unlock` : "Win a beat to renew"}>
+            {avatar(i)}{name}
+          </span>)}
+        </span>
+      </button>
+      <dialog className="pet-dialog" ref={dialog} aria-label="Pets & play"
+        onClose={() => { play("Play a beat"); say(""); }}>
+        <div className="recent-head">
+          <h2>Pets & play</h2>
+          <button className="btn-ghost-round" aria-label="Close" onClick={() => dialog.current?.close()}><XIcon /></button>
+        </div>
+        <p>{enabled ? "Hover over the top bar. Click your pet to record, then click again to finish. Click the strip above your pet to tuck it away in Decibeat." : "Enable the top bar to use your pet for dictation."}</p>
+        <div className="pet-list">
+          {names.map((name, i) => (
+            <button type="button" key={name} disabled={busy || !available(i)}
+              aria-pressed={pet === i} onClick={() => void update(i)}>
+              {avatar(i)}{name}
+              <small>{!i ? "Always" : available(i) ? `${Math.ceil((until[i]-now)/86400000)}d left` : i === 4 ? `${remaining} days` : xp < goals[i] ? `${goals[i]} XP` : "Renew"}</small>
+            </button>
+          ))}
+        </div>
+        <p>Earn 5 XP per dictation or 10 per win, plus 15 for your first activity each day. Pets last 30 days. One win renews Lyra, Riff and Orion.</p>
+        <p>Unlock Zenith with 300 XP and 15 active days in 30. Any 7 active days in the next term renew access for 30 more days.</p>
+        {!enabled && <button className="btn" onClick={onEnable}>Enable pets on the top bar</button>}
+        <button className="btn beat-game" data-hit={beat === "Tap!"} disabled={busy} onClick={tap}>
+          {beat}
+        </button>
+        <span role="status">{message || `Level ${level} · ${xp} XP`}</span>
+        <div className="actions-inline">
+          {perks.map((perk,i) => i > 0 && available(i) &&
+            <button className="btn-link" key={i} onClick={() => void copy(i)}>{perk}</button>)}
+        </div>
+      </dialog>
+    </>
+  );
+}

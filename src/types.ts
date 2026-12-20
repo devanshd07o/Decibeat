@@ -19,8 +19,18 @@ export type ViewId =
 
 export type HandleStyle = "bump" | "capsule";
 export type HandleEdge = "top" | "bottom" | "left" | "right";
+export type TransitionStyle = "nib_flow" | "sea_glass_swell" | "edge_morph" | "subtle";
+export type Provider = "gemini" | "groq" | "openai" | "xai" | "anthropic" | "openrouter" | "cerebras" | "mistral";
+
+export interface Writer {
+  provider: Provider;
+  model: string;
+  useProviderAudio: boolean;
+}
 
 export interface AppSettings {
+  writer: Writer | null;
+  transitionStyle: TransitionStyle;
   languageMode: LanguageMode;
   primaryModel: string;
   fallbackModel: string;
@@ -32,6 +42,7 @@ export interface AppSettings {
   dictionary: string[];
   autoPaste: boolean;
   overlayEnabled: boolean;
+  petSize: number;
   handleStyle: HandleStyle;
   handleEdge: HandleEdge;
   autoHideFullscreen: boolean;
@@ -46,10 +57,7 @@ export interface KeyStatus {
   source: "vault" | "env" | "none" | string;
 }
 
-export interface VaultStatus {
-  gemini: KeyStatus;
-  groq: KeyStatus;
-}
+export type VaultStatus = Record<Provider, KeyStatus>;
 
 export interface ConnectionTestResult {
   ok: boolean;
@@ -107,7 +115,10 @@ export interface UsageStats {
   streakDays: number;
 }
 
+export type PetProgress = { xp: number; days: number[]; selected: number; until: number[] };
+
 export interface WorkspaceSnapshot {
+  pets?: PetProgress;
   history: HistoryEntry[];
   snippets: SnippetRule[];
   styles: AppStyleProfile[];
@@ -115,6 +126,7 @@ export interface WorkspaceSnapshot {
 }
 
 export interface BootstrapPayload {
+  catalog: Record<Provider, string[]>;
   appName: string;
   version: string;
   os: string;
@@ -128,5 +140,6 @@ export interface BootstrapPayload {
   workspace: WorkspaceSnapshot;
   availableGeminiModels: string[];
   availableGroqModels: string[];
+  availableSpeechModels: string[];
   availableHotkeys: string[];
 }

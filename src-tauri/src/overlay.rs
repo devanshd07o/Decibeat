@@ -19,15 +19,20 @@ pub enum OverlayAction {
     ToggleRecord,
     StopRecord,
     CancelRecord,
-    OpenDashboard,
-    OpenSettings,
-    FutureMode,
+    Navigate(&'static str),
     Moved(i32, i32),
     EdgeChanged(HandleEdge, i32, i32),
 }
 
+static PET_SIZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(76);
+pub fn set_pet_size(size: u8) {
+    PET_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(windows)]
 mod platform {
+    mod dock;
+    use dock::Dock;
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -49,12 +54,13 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, PostMessageW,
-        RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-        CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER,
-        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect,
+        GetWindowThreadProcessId, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetTimer,
+        SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+        HTCLIENT, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use super::{OverlayAction, OverlayMode};
@@ -148,7 +154,8 @@ mod platform {
     struct OverlayCtx {
         meter: AudioMeter,
         callback: Box<dyn Fn(OverlayAction) + Send>,
-        phase: f32,
+        dock: Option<Dock>,
+        started: Instant,
         hover_t: f32,
         hover_vel: f32,
         hovered: bool,
@@ -454,6 +461,8 @@ mod platform {
             tinted_rim,
         };
 
+        let reveal = smoothstep(0.0, 0.30, phase);
+        let sweep = phase * 3.2 - 0.2;
         // Pass 1: 3D liquid-jelly shell
         for y in 0..h {
             let py = y as f32 + 0.5;
@@ -467,8 +476,16 @@ mod platform {
                         let vert = is_vertical_edge(edge);
                         if hover_t < 0.38 {
                             // Low-profile glowing core indicator inside slim edge bump
-                            let core_hw = if vert { 2.5 } else { (hw * 0.36).max(12.0) };
-                            let core_hh = if vert { (hh * 0.36).max(12.0) } else { 2.5 };
+                            let core_hw = if vert {
+                                2.5
+                            } else {
+                                hw * (0.18 + 0.22 * reveal)
+                            };
+                            let core_hh = if vert {
+                                hh * (0.18 + 0.22 * reveal)
+                            } else {
+                                2.5
+                            };
                             let cd = sd_rounded_rect(px, py, cx, cy, core_hw, core_hh, 3.0);
                             if cd < 1.2 {
                                 let ca = (1.0 - cd / 1.2).clamp(0.0, 1.0) * (1.0 - hover_t / 0.38);
@@ -480,7 +497,9 @@ mod platform {
                                 let cr = teal.0 * (1.0 - mix) + aqua.0 * mix;
                                 let cg = teal.1 * (1.0 - mix) + aqua.1 * mix;
                                 let cb = teal.2 * (1.0 - mix) + aqua.2 * mix;
-                                blend_pm(cell, cr, cg, cb, ca * 0.85);
+                                blend_pm(cell, cr, cg, cb, ca);
+                                let shine = 1.0 - smoothstep(0.0, 0.14, (mix - sweep).abs());
+                                blend_pm(cell, 1.0, 1.0, 1.0, ca * shine * 0.75);
                             }
                         } else {
                             let ia = smoothstep(0.38, 0.78, hover_t);
@@ -579,10 +598,17 @@ mod platform {
                     }
                     OverlayMode::Refining => {
                         let dist = (px - cx).hypot(py - cy);
-                        let ang = (py - cy).atan2(px - cx);
+                        blend_pm(
+                            cell,
+                            teal.0,
+                            teal.1,
+                            teal.2,
+                            (4.0 + (phase * 7.0).sin() - dist).clamp(0.0, 1.0),
+                        );
                         let ring = (1.0 - (dist - 19.0).abs() / 3.0).clamp(0.0, 1.0);
                         if ring > 0.001 {
-                            let a1 = (ang - phase * 6.4).rem_euclid(std::f32::consts::TAU);
+                            let a1 = ((py - cy).atan2(px - cx) - phase * 5.2)
+                                .rem_euclid(std::f32::consts::TAU);
                             let arc1 = smoothstep(0.0, 0.4, a1) * (1.0 - smoothstep(2.2, 2.8, a1));
                             let arc2 = smoothstep(3.2, 3.6, a1) * (1.0 - smoothstep(4.6, 5.1, a1));
                             blend_pm(cell, teal.0, teal.1, teal.2, ring * arc1);
@@ -593,13 +619,14 @@ mod platform {
                         let s1 = point_to_seg(px, py, cx - 11.0, cy, cx - 3.0, cy + 8.5);
                         let s2 = point_to_seg(px, py, cx - 3.0, cy + 8.5, cx + 12.0, cy - 8.5);
                         let ca = (1.0 - s1.min(s2) / 2.8).clamp(0.0, 1.0);
-                        blend_pm(cell, accent.0, accent.1, accent.2, ca);
+                        let ink = (cx - 13.0 + 28.0 * reveal - px).clamp(0.0, 1.0);
+                        blend_pm(cell, accent.0, accent.1, accent.2, ca * ink);
                     }
                     OverlayMode::Error => {
                         let s1 = point_to_seg(px, py, cx - 8.5, cy - 8.5, cx + 8.5, cy + 8.5);
                         let s2 = point_to_seg(px, py, cx - 8.5, cy + 8.5, cx + 8.5, cy - 8.5);
                         let ea = (1.0 - s1.min(s2) / 2.8).clamp(0.0, 1.0);
-                        blend_pm(cell, coral.0, coral.1, coral.2, ea);
+                        blend_pm(cell, coral.0, coral.1, coral.2, ea * reveal);
                     }
                     OverlayMode::Idle => {}
                 }
@@ -641,12 +668,13 @@ mod platform {
                 let i0 = pos.floor() as usize;
                 let i1 = (i0 + 1).min(WAVEFORM_BARS - 1);
                 let frac = pos - i0 as f32;
-                let amp = (waveform[i0] * (1.0 - frac) + waveform[i1] * frac).max(0.14);
+                let level = waveform[i0] * (1.0 - frac) + waveform[i1] * frac;
+                let amp = (0.32 + level * 0.55 + rms * 0.65).min(1.0);
                 let env = (t * std::f32::consts::PI).sin().powf(0.55);
                 let mid = if vert { cx } else { cy };
-                let o1 = mid + (phase * 10.5 + t * 14.0).sin() * amp * max_amp * env;
-                let o2 = mid - (phase * 7.8 + t * 10.0).cos() * amp * (max_amp * 0.68) * env;
-                let o3 = mid + (phase * 13.0 - t * 18.0).sin() * amp * (max_amp * 0.42) * env;
+                let o1 = mid + (phase * 6.0 - t * 12.0).sin() * amp * max_amp * env;
+                let o2 = mid - (phase * 4.5 + t * 10.0).cos() * amp * (max_amp * 0.68) * env;
+                let o3 = mid + (phase * 7.5 - t * 16.0).sin() * amp * (max_amp * 0.42) * env;
                 let r1 = teal.0 * (1.0 - t) + aqua.0 * t;
                 let g1 = teal.1 * (1.0 - t) + aqua.1 * t;
                 let b1 = teal.2 * (1.0 - t) + aqua.2 * t;
@@ -696,6 +724,11 @@ mod platform {
             }
         }
 
+        downsample(&ss_buf, out_w, out_h)
+    }
+
+    fn downsample(ss_buf: &[[f32; 4]], out_w: i32, out_h: i32) -> (i32, i32, Vec<u8>) {
+        let w = out_w * SS;
         // 2x2 box downsample into premultiplied BGRA bytes
         let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];
         for oy in 0..out_h {
@@ -732,7 +765,17 @@ mod platform {
             return (x, y);
         }
         match ctx.edge {
-            HandleEdge::Top => ((ctx.anchor_x - w / 2).clamp(12, (sw - w - 12).max(12)), 0),
+            HandleEdge::Top => {
+                let margin = if super::PET_SIZE.load(Ordering::Relaxed) > 0 {
+                    120
+                } else {
+                    12 + w / 2
+                };
+                (
+                    ctx.anchor_x.clamp(margin, (sw - margin).max(margin)) - w / 2,
+                    0,
+                )
+            }
             HandleEdge::Bottom => (
                 (ctx.anchor_x - w / 2).clamp(12, (sw - w - 12).max(12)),
                 (sh - h).max(0),
@@ -747,17 +790,26 @@ mod platform {
 
     unsafe fn paint_hwnd(hwnd: HWND, ctx: &mut OverlayCtx) {
         let mode = decode_mode(OVERLAY_MODE.load(Ordering::SeqCst));
+        let t = ctx.started.elapsed().as_secs_f32();
+        if mode == OverlayMode::Idle && ctx.hover_t == 0. {
+            ctx.dock = None;
+        } else if mode == OverlayMode::Idle || ctx.dock.is_none() {
+            ctx.dock = Dock::current(ctx.style, ctx.edge);
+        }
         let rms = ctx.meter.current_rms();
-        let wave = ctx.meter.snapshot_waveform();
-        let (w, h, pixels) = render_frame(
-            mode,
-            ctx.style,
-            ctx.edge,
-            ctx.hover_t,
-            ctx.phase,
-            rms,
-            &wave,
-        );
+        let (w, h, pixels) = if let Some(dock) = ctx.dock {
+            dock.render(mode, t, rms, ctx.hover_t.min(1.))
+        } else {
+            render_frame(
+                mode,
+                ctx.style,
+                ctx.edge,
+                ctx.hover_t,
+                t,
+                rms,
+                &ctx.meter.snapshot_waveform(),
+            )
+        };
 
         let hdc_mem = CreateCompatibleDC(None);
         if hdc_mem.0.is_null() {
@@ -789,7 +841,7 @@ mod platform {
         }
         let old_obj = SelectObject(hdc_mem, hbmp.into());
 
-        let (px, py) = if ctx.dragging {
+        let (px, py) = if ctx.dragging && ctx.drag_moved {
             (ctx.cur_x, ctx.cur_y)
         } else {
             anchored_pos(ctx, w, h)
@@ -829,6 +881,12 @@ mod platform {
         let _ = DeleteDC(hdc_mem);
     }
 
+    unsafe fn dashboard_focused() -> bool {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        pid == std::process::id()
+    }
+
     unsafe fn should_hide_for_fullscreen() -> bool {
         if let Ok(state) = SHQueryUserNotificationState() {
             return state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
@@ -854,11 +912,18 @@ mod platform {
             0.0
         };
         let needs_anim = mode != OverlayMode::Idle
-            || ctx.flash_until.is_some()
+            || (ctx.hovered && ctx.dock.is_some())
+            || ctx.started.elapsed().as_millis() < 450
             || (ctx.hover_t - target).abs() > 0.004
             || ctx.hover_vel.abs() > 0.01;
         if needs_anim {
-            let _ = SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
+            let interval = if ctx.dock.is_some() && (ctx.hover_t == 1. || mode != OverlayMode::Idle)
+            {
+                33
+            } else {
+                16
+            };
+            let _ = SetTimer(Some(hwnd), TIMER_ANIM, interval, None);
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_ANIM);
         }
@@ -906,6 +971,7 @@ mod platform {
         match msg {
             WM_NCHITTEST => LRESULT(HTCLIENT as isize),
             WM_SYNC_STATE => {
+                ctx.started = Instant::now();
                 let mode = decode_mode(OVERLAY_MODE.load(Ordering::SeqCst));
                 match mode {
                     OverlayMode::Recording | OverlayMode::Refining => {
@@ -931,7 +997,11 @@ mod platform {
                 LRESULT(0)
             }
             WM_SET_VISIBLE => {
+                ctx.hovered = false;
+                ctx.hover_t = 0.;
+                ctx.hover_vel = 0.;
                 apply_effective_visibility(hwnd, ctx);
+                ensure_anim_timer(hwnd, ctx);
                 LRESULT(0)
             }
             WM_SET_CONFIG => {
@@ -967,7 +1037,7 @@ mod platform {
             WM_TIMER => {
                 if wparam.0 == TIMER_FULLSCREEN {
                     if ctx.auto_hide_fs && !ctx.dragging {
-                        let fs = should_hide_for_fullscreen();
+                        let fs = !dashboard_focused() && should_hide_for_fullscreen();
                         if fs != ctx.hidden_by_fs {
                             ctx.hidden_by_fs = fs;
                             apply_effective_visibility(hwnd, ctx);
@@ -986,7 +1056,7 @@ mod platform {
                                 && pt.x <= rect.right + pad
                                 && pt.y >= rect.top - pad
                                 && pt.y <= rect.bottom + pad;
-                            if !inside {
+                            if !inside && !(ctx.dock.is_some() && dashboard_focused()) {
                                 ctx.hovered = false;
                             }
                         }
@@ -994,11 +1064,23 @@ mod platform {
                     if let Some(until) = ctx.flash_until {
                         if Instant::now() >= until {
                             ctx.flash_until = None;
+                            ctx.started = Instant::now();
                             OVERLAY_MODE.store(encode_mode(OverlayMode::Idle), Ordering::SeqCst);
                             apply_effective_visibility(hwnd, ctx);
                         }
                     }
 
+                    // Keep the idle pet through navigation. Repaint only around blinks and changes.
+                    if mode == OverlayMode::Idle
+                        && ctx.hovered
+                        && ctx.hover_t == 1.
+                        && ctx.hover_vel == 0.
+                        && ctx.dock.is_some()
+                        && ctx.dock == Dock::current(ctx.style, ctx.edge)
+                        && (ctx.started.elapsed().as_secs_f32() % 3.1 - 1.5).abs() > 0.20
+                    {
+                        return LRESULT(0);
+                    }
                     // Smooth elastic jelly spring for Edge Bump hover expansion
                     let target = if ctx.hovered
                         && mode == OverlayMode::Idle
@@ -1009,22 +1091,22 @@ mod platform {
                         0.0
                     };
                     let dt = 0.016f32;
-                    let force = (target - ctx.hover_t) * 210.0;
-                    ctx.hover_vel = (ctx.hover_vel + force * dt) * 0.78;
+                    let force = (target - ctx.hover_t) * 490.0;
+                    ctx.hover_vel = (ctx.hover_vel + force * dt) * 0.61;
                     ctx.hover_t = (ctx.hover_t + ctx.hover_vel * dt).clamp(0.0, 1.08);
                     if (ctx.hover_t - target).abs() <= 0.004 && ctx.hover_vel.abs() <= 0.01 {
                         ctx.hover_t = target;
                         ctx.hover_vel = 0.0;
                     }
 
-                    ctx.phase = (ctx.phase + 0.024) % 1000.0;
                     paint_hwnd(hwnd, ctx);
                     ensure_anim_timer(hwnd, ctx);
                 }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                if !ctx.tracking_leave {
+                let entered = !ctx.tracking_leave;
+                if entered {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1034,7 +1116,8 @@ mod platform {
                     let _ = TrackMouseEvent(&mut tme);
                     ctx.tracking_leave = true;
                 }
-                if !ctx.hovered
+                if entered
+                    && !ctx.hovered
                     && ctx.style == HandleStyle::Bump
                     && decode_mode(OVERLAY_MODE.load(Ordering::SeqCst)) == OverlayMode::Idle
                 {
@@ -1042,7 +1125,12 @@ mod platform {
                     ensure_anim_timer(hwnd, ctx);
                 }
 
-                if ctx.dragging {
+                if ctx.dragging
+                    && (ctx.dock.is_none()
+                        || (ctx.drag_start_cursor.1 < 12
+                            && decode_mode(OVERLAY_MODE.load(Ordering::SeqCst))
+                                == OverlayMode::Idle))
+                {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let dx = pt.x - ctx.drag_start_cursor.0;
@@ -1070,7 +1158,7 @@ mod platform {
             }
             WM_MOUSELEAVE_MSG => {
                 ctx.tracking_leave = false;
-                if !ctx.dragging && ctx.hovered {
+                if !ctx.dragging && ctx.hovered && ctx.dock.is_none() {
                     ctx.hovered = false;
                     ensure_anim_timer(hwnd, ctx);
                 }
@@ -1116,6 +1204,15 @@ mod platform {
                         let local_x = (lparam.0 & 0xFFFF) as i16 as i32;
                         let local_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                         let mode = decode_mode(OVERLAY_MODE.load(Ordering::SeqCst));
+                        if let Some(dock) = ctx.dock {
+                            if mode == OverlayMode::Idle && local_y < 12 && dashboard_focused() {
+                                ctx.hovered = false;
+                                ensure_anim_timer(hwnd, ctx);
+                            } else if let Some(action) = dock.action(mode, local_x, local_y) {
+                                (ctx.callback)(action);
+                            }
+                            return LRESULT(0);
+                        }
                         match mode {
                             OverlayMode::Recording => {
                                 let vert =
@@ -1142,13 +1239,13 @@ mod platform {
                                     local_x as f32 / ctx.last_w.max(1) as f32
                                 };
                                 if t < 0.28 {
-                                    (ctx.callback)(OverlayAction::OpenDashboard);
+                                    (ctx.callback)(OverlayAction::Navigate("studio"));
                                 } else if t < 0.60 {
                                     (ctx.callback)(OverlayAction::ToggleRecord);
                                 } else if t < 0.80 {
-                                    (ctx.callback)(OverlayAction::OpenSettings);
+                                    (ctx.callback)(OverlayAction::Navigate("engine"));
                                 } else {
-                                    (ctx.callback)(OverlayAction::FutureMode);
+                                    (ctx.callback)(OverlayAction::Navigate("insights"));
                                 }
                             }
                             _ => {
@@ -1160,11 +1257,11 @@ mod platform {
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                (ctx.callback)(OverlayAction::OpenDashboard);
+                (ctx.callback)(OverlayAction::Navigate("studio"));
                 LRESULT(0)
             }
             m if m == crate::win32_ops::WM_OPEN_DASHBOARD => {
-                (ctx.callback)(OverlayAction::OpenDashboard);
+                (ctx.callback)(OverlayAction::Navigate("studio"));
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1222,7 +1319,8 @@ mod platform {
                 let ctx = Box::new(OverlayCtx {
                     meter,
                     callback: Box::new(callback),
-                    phase: 0.0,
+                    dock: None,
+                    started: Instant::now(),
                     hover_t: 0.0,
                     hover_vel: 0.0,
                     hovered: false,
@@ -1274,6 +1372,7 @@ mod platform {
                     let _ = SetTimer(Some(hwnd), TIMER_FULLSCREEN, 1500, None);
                 }
                 paint_hwnd(hwnd, &mut *raw_ctx);
+                ensure_anim_timer(hwnd, &*raw_ctx);
                 let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
 
                 let mut msg = MSG::default();
