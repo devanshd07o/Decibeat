@@ -108,8 +108,8 @@ export function ActionView({settings, profile, busy, onPersistSettings, onSavePr
         <div>
           <h1 className="view-title">AI Action</h1>
           <p className="view-sub">{settings.autoPaste
-            ? <>Click where you want the reply, then press <kbd>{settings.hotkey}</kbd> to start and again to finish. Keep that window active.</>
-            : <>Auto-paste is off. Copy a reply below or <button type="button" className="btn-link" disabled={saving} onClick={() => void onPersistSettings({ autoPaste: true }, "Auto-paste enabled.")}>turn on auto-paste</button>.</>}
+            ? <>Click where you want the reply, then press <kbd>{settings.hotkey}</kbd> to start and again to finish. If the cursor is unavailable, the reply will be copied when possible.</>
+            : <>Auto-paste is off. Replies are copied when possible; if your clipboard changed, copy from history. Or <button type="button" className="btn-link" disabled={saving} onClick={() => void onPersistSettings({ autoPaste: true }, "Auto-paste enabled.")}>turn on auto-paste</button>.</>}
           </p>
         </div>
         {voice}
@@ -265,7 +265,7 @@ export function ActionView({settings, profile, busy, onPersistSettings, onSavePr
                   <div className="toggle-copy">
                     <span className="toggle-title">Auto-fill personal details</span>
                     <span className="toggle-sub">
-                      Uses only relevant fields (name, email, links). History is never shared.
+                      Uses saved details only when explicitly requested. Recent AI Action context is used only for follow-ups.
                     </span>
                   </div>
                   <Switch

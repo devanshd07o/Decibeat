@@ -99,91 +99,531 @@ impl PersonalProfile {
         self
     }
 
-    /// Returns only the minimal relevant subset of saved profile fields when opt-in is enabled.
-    /// Never returns unrelated workspace entries or dictation history.
-    pub fn minimal_context_for(&self, instruction: &str) -> Option<String> {
-        if !self.share_with_ai {
-            return None;
+    /// Authorization for profile autofill is per request, not a broad task-category match.
+    /// An explicit user-selected template can request a field, but a spoken exclusion wins.
+    pub(crate) fn access_for(&self, instruction: &str, template: Option<&str>) -> ProfileAccess {
+        let raw = policy_words(instruction);
+        let tpl = policy_words(template.unwrap_or_default());
+        let mut access = ProfileAccess::default();
+        for (idx, field) in PROFILE_FIELDS.iter().enumerate() {
+            let denied = denies_field(&raw, field.1) || denies_field(&tpl, field.1);
+            access.denied[idx] = denied;
+            access.allowed[idx] = self.share_with_ai
+                && !denied
+                && (has_any_phrase(&raw, field.2) || has_any_phrase(&tpl, field.2));
         }
-        let lower = instruction.to_lowercase();
-        let wants_any_contact = [
-            "email",
-            "mail",
-            "letter",
-            "cover",
-            "resume",
-            "cv",
-            "bio",
-            "intro",
-            "introduce",
-            "contact",
-            "signature",
-            "sign off",
-            "sign-off",
-            "reach out",
-            "outreach",
-            "dm",
-            "message",
-            "apply",
-            "application",
-            "profile",
-            "about me",
-            "social",
-            "link",
-            "portfolio",
-            "connect",
-            "pitch",
-            "detail",
-            "naam",
-            "mera",
-            "apna",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw));
-
-        let mut lines = Vec::new();
-        let mut add = |label: &str, val: &str| {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                lines.push(format!("- {label}: {trimmed}"));
+        // Generic sign-off is not consent to share contact details. "My signature" requests
+        // a familiar name-only sign-off; contact fields still require a separate request.
+        if has_any_phrase(&raw, SIGNATURE_REQUESTS) || has_any_phrase(&tpl, SIGNATURE_REQUESTS) {
+            access.allowed[0] = self.share_with_ai
+                && !access.denied[0]
+                && !has_any_phrase(&raw, SIGNATURE_DENIALS)
+                && !has_any_phrase(&tpl, SIGNATURE_DENIALS);
+        }
+        // "My contact details" is explicit for email and phone (not social accounts or notes).
+        if has_any_phrase(&raw, CONTACT_REQUESTS) || has_any_phrase(&tpl, CONTACT_REQUESTS) {
+            for idx in [3, 4] {
+                access.allowed[idx] |= self.share_with_ai && !access.denied[idx];
             }
+        }
+        if has_any_phrase(&raw, PROFILE_DENIALS) || has_any_phrase(&tpl, PROFILE_DENIALS) {
+            access.allowed.fill(false);
+            access.denied.fill(true);
+        }
+        // "Only my name" or "my email only" is an explicit narrow override of a
+        // wider selected template or prior turn; it never grants other fields.
+        let only_field = |idx: usize| {
+            PROFILE_FIELDS[idx].2.iter().any(|phrase| {
+                has_any_phrase(
+                    &raw,
+                    &[&format!("only {phrase}"), &format!("{phrase} only")],
+                )
+            }) || (idx == 0 && has_any_phrase(&raw, &["only my signature", "my signature only"]))
         };
-
-        let mentions = |kws: &[&str]| kws.iter().any(|k| lower.contains(k));
-        if wants_any_contact || mentions(&["name", "i am", "i'm", "myself", "my "]) {
-            add("Name", &self.full_name);
+        if (0..PROFILE_FIELDS.len()).any(only_field) {
+            for idx in 0..PROFILE_FIELDS.len() {
+                if !only_field(idx) {
+                    access.allowed[idx] = false;
+                    access.denied[idx] = true;
+                }
+            }
         }
-        if wants_any_contact || mentions(&["role", "title", "job", "position", "work"]) {
-            add("Role", &self.role);
+        // Removing a signature overrides a template's implicit autofill, but does not
+        // forbid a separately and explicitly requested field in the body of the draft.
+        if has_any_phrase(&raw, SIGNATURE_DENIALS) {
+            for (idx, field) in PROFILE_FIELDS.iter().enumerate() {
+                let expressly_requested = has_any_phrase(&raw, field.2)
+                    || ([3, 4].contains(&idx) && has_any_phrase(&raw, CONTACT_REQUESTS));
+                access.allowed[idx] &= expressly_requested;
+                // Don't re-enable an old signature by merging an earlier turn.
+                access.denied[idx] |= !expressly_requested;
+            }
         }
-        if wants_any_contact || mentions(&["company", "org", "team", "workplace"]) {
-            add("Company", &self.company);
-        }
-        if wants_any_contact || mentions(&["email", "mail", "contact"]) {
-            add("Email", &self.email);
-        }
-        if wants_any_contact || mentions(&["phone", "number", "call", "whatsapp", "mobile"]) {
-            add("Phone", &self.phone);
-        }
-        if wants_any_contact || mentions(&["website", "site", "portfolio", "web", "url", "link"]) {
-            add("Website", &self.website);
-        }
-        if wants_any_contact || mentions(&["linkedin", "profile", "social", "link"]) {
-            add("LinkedIn", &self.linkedin);
-        }
-        if wants_any_contact || mentions(&["github", "repo", "code", "social", "link"]) {
-            add("GitHub", &self.github);
-        }
-        if wants_any_contact && !self.extra_note.trim().is_empty() {
-            add("Note", &self.extra_note);
-        }
-
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.join("\n"))
-        }
+        access
     }
+
+    pub fn minimal_context_for(&self, instruction: &str) -> Option<String> {
+        self.access_for(instruction, None).context(self)
+    }
+
+    pub(crate) fn profile_values(&self) -> [&str; 9] {
+        [
+            &self.full_name,
+            &self.role,
+            &self.company,
+            &self.email,
+            &self.phone,
+            &self.website,
+            &self.linkedin,
+            &self.github,
+            &self.extra_note,
+        ]
+    }
+}
+
+/// Labels, explicit field aliases for exclusion, and explicit possessive requests.
+/// Names and contact strings remain on-device unless their own field is requested.
+const PROFILE_FIELDS: [(&str, &[&str], &[&str]); 9] = [
+    (
+        "Name",
+        &["name", "naam", "नाम"],
+        &[
+            "my name",
+            "my full name",
+            "saved name",
+            "profile name",
+            "mera naam",
+            "mera name",
+            "apna naam",
+            "मेरा नाम",
+            "मेरे नाम",
+            "अपना नाम",
+        ],
+    ),
+    (
+        "Role",
+        &["role", "job title", "designation", "पद"],
+        &[
+            "my role",
+            "my job title",
+            "my designation",
+            "saved role",
+            "profile role",
+            "mera role",
+            "meri designation",
+            "apna role",
+            "मेरा पद",
+            "मेरी भूमिका",
+        ],
+    ),
+    (
+        "Company",
+        &[
+            "company",
+            "organization",
+            "organisation",
+            "college",
+            "workplace",
+            "कंपनी",
+            "कॉलेज",
+        ],
+        &[
+            "my company",
+            "my organization",
+            "my organisation",
+            "my college",
+            "my workplace",
+            "saved company",
+            "profile company",
+            "meri company",
+            "mera college",
+            "apni company",
+            "मेरी कंपनी",
+            "मेरा कॉलेज",
+        ],
+    ),
+    (
+        "Email",
+        &["email", "e mail", "mail address", "mail id", "ईमेल"],
+        &[
+            "my email address",
+            "my e mail address",
+            "my email id",
+            "my mail address",
+            "my mail id",
+            "include my email",
+            "add my email",
+            "insert my email",
+            "mention my email",
+            "use my email",
+            "from my email",
+            "saved email",
+            "profile email",
+            "mera email address",
+            "meri email address",
+            "mera email id",
+            "mera mail id",
+            "mera email add",
+            "meri email add",
+            "add mera email",
+            "email id apna",
+            "मेरी ईमेल जोड़ो",
+            "मेरा ईमेल जोड़ो",
+            "मेरा ईमेल पता",
+        ],
+    ),
+    (
+        "Phone",
+        &[
+            "phone",
+            "mobile",
+            "telephone",
+            "contact number",
+            "फोन",
+            "फ़ोन",
+            "नंबर",
+        ],
+        &[
+            "my phone number",
+            "my mobile number",
+            "my telephone number",
+            "my contact number",
+            "include my phone",
+            "add my phone",
+            "insert my phone",
+            "mention my phone",
+            "use my phone number",
+            "saved phone",
+            "profile phone",
+            "mera phone number",
+            "mera mobile number",
+            "mera number",
+            "apna number",
+            "मेरा फोन नंबर",
+            "मेरा फ़ोन नंबर",
+            "मेरा नंबर",
+        ],
+    ),
+    (
+        "Website",
+        &["website", "portfolio url", "वेबसाइट"],
+        &[
+            "my website",
+            "my portfolio url",
+            "saved website",
+            "profile website",
+            "meri website",
+            "apni website",
+            "मेरी वेबसाइट",
+        ],
+    ),
+    (
+        "LinkedIn",
+        &["linkedin", "linked in"],
+        &[
+            "my linkedin",
+            "my linked in",
+            "saved linkedin",
+            "profile linkedin",
+            "mera linkedin",
+            "meri linkedin",
+            "apna linkedin",
+            "मेरा linkedin",
+            "मेरा लिंक्डइन",
+        ],
+    ),
+    (
+        "GitHub",
+        &["github", "git hub"],
+        &[
+            "my github",
+            "my git hub",
+            "saved github",
+            "profile github",
+            "mera github",
+            "meri github",
+            "apna github",
+            "मेरा github",
+            "मेरा गिटहब",
+        ],
+    ),
+    (
+        "Note",
+        &["profile note", "saved profile note"],
+        &[
+            "my profile note",
+            "my saved profile note",
+            "my saved bio note",
+            "mera profile note",
+            "मेरा प्रोफाइल नोट",
+        ],
+    ),
+];
+
+const SIGNATURE_REQUESTS: &[&str] = &[
+    "my signature",
+    "my saved signature",
+    "saved signature",
+    "my sign off",
+    "meri signature",
+    "mera signature",
+    "apna signature",
+    "मेरी signature",
+    "मेरे हस्ताक्षर",
+];
+const SIGNATURE_DENIALS: &[&str] = &[
+    "no signature",
+    "without signature",
+    "without my signature",
+    "dont include my signature",
+    "dont add my signature",
+    "do not include my signature",
+    "do not add my signature",
+    "signature mat",
+    "signature nahi",
+    "बिना हस्ताक्षर",
+    "signature मत",
+];
+const CONTACT_REQUESTS: &[&str] = &[
+    "my contact details",
+    "my contact information",
+    "saved contact details",
+    "mera contact detail",
+    "mere contact details",
+    "meri contact details",
+    "apne contact details",
+    "मेरे संपर्क विवरण",
+];
+const PROFILE_DENIALS: &[&str] = &[
+    "no personal details",
+    "no personal information",
+    "no personal data",
+    "without personal details",
+    "without my details",
+    "without my personal details",
+    "dont use my profile",
+    "do not use my profile",
+    "dont include personal details",
+    "do not include personal details",
+    "personal details mat",
+    "personal details nahi",
+    "बिना व्यक्तिगत जानकारी",
+    "personal details मत",
+];
+
+pub(crate) fn policy_words(text: &str) -> String {
+    let lower = text.to_lowercase();
+    lower
+        .chars()
+        .filter_map(|c| {
+            if matches!(c, '\'' | '’') {
+                None
+            } else if c.is_alphanumeric() || ('\u{0900}'..='\u{0963}').contains(&c) {
+                Some(c)
+            } else {
+                Some(' ')
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn has_any_phrase(words: &str, phrases: &[&str]) -> bool {
+    let hay = format!(" {words} ");
+    phrases.iter().any(|p| hay.contains(&format!(" {p} ")))
+}
+
+fn denies_field(words: &str, aliases: &[&str]) -> bool {
+    let hay = format!(" {words} ");
+    let negative_prefixes = [
+        "no",
+        "without",
+        "omit",
+        "remove",
+        "avoid",
+        "dont include",
+        "dont add",
+        "dont share",
+        "dont use",
+        "dont mention",
+        "dont give",
+        "dont insert",
+        "dont reveal",
+        "dont send",
+        "do not include",
+        "do not add",
+        "do not share",
+        "do not use",
+        "do not mention",
+        "do not give",
+        "do not insert",
+        "do not reveal",
+        "do not send",
+        "never include",
+        "never share",
+        "never add",
+    ];
+    let coordinated_denial = negative_prefixes.iter().any(|prefix| {
+        hay.match_indices(&format!(" {prefix} ")).any(|(index, _)| {
+            // Support coordinated omissions like "don't include my email or phone".
+            // Stop a negative clause at an explicit positive transition.
+            let tail = &hay[index + prefix.len() + 2..];
+            let end = [
+                " but ",
+                " instead ",
+                " however ",
+                " and include ",
+                " and add ",
+                " and use ",
+            ]
+            .iter()
+            .filter_map(|separator| tail.find(separator))
+            .min()
+            .unwrap_or(tail.len());
+            let clause = tail[..end]
+                .split_whitespace()
+                .take(12)
+                .collect::<Vec<_>>()
+                .join(" ");
+            has_any_phrase(&clause, aliases)
+        })
+    });
+    coordinated_denial
+        || aliases.iter().any(|alias| {
+            ["mat", "nahi", "मत", "नहीं"]
+                .iter()
+                .any(|suffix| hay.contains(&format!(" {alias} {suffix} ")))
+        })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProfileAccess {
+    allowed: [bool; 9],
+    denied: [bool; 9],
+}
+
+impl ProfileAccess {
+    pub(crate) fn has_denial(&self) -> bool {
+        self.denied.iter().any(|denied| *denied)
+    }
+
+    pub(crate) fn context(&self, profile: &PersonalProfile) -> Option<String> {
+        let values = profile.profile_values();
+        let lines: Vec<String> = PROFILE_FIELDS
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, field)| {
+                let value = values[idx].trim();
+                (self.allowed[idx] && !value.is_empty()).then(|| format!("- {}: {value}", field.0))
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// Merge a prior expressly authorized turn only for a confirmed follow-up.
+    /// Current exclusions must always win.
+    pub(crate) fn with_prior(mut self, previous: Self) -> Self {
+        for idx in 0..self.allowed.len() {
+            self.allowed[idx] |= previous.allowed[idx] && !self.denied[idx];
+        }
+        self
+    }
+
+    pub(crate) fn unauthorized_value(
+        &self,
+        profile: &PersonalProfile,
+        text: &str,
+        source: &str,
+    ) -> bool {
+        profile
+            .profile_values()
+            .iter()
+            .enumerate()
+            .any(|(idx, value)| {
+                if self.allowed[idx]
+                    || value.trim().is_empty()
+                    || !profile_value_present(idx, text, value)
+                {
+                    return false;
+                }
+                // A value spoken verbatim or present in an explicit selected template is ordinary
+                // source data, not implicit profile autofill. A direct omission still wins.
+                let provided = profile_value_present(idx, source, value)
+                    || ((idx == 1 || idx == 2)
+                        && has_any_phrase(&policy_words(source), &[&policy_words(value)]));
+                self.denied[idx] || !provided
+            })
+    }
+}
+
+fn profile_value_present(idx: usize, text: &str, value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if idx == 4 {
+        // Match phone numbers across common punctuation formats, while requiring a
+        // sufficiently specific identifier and never joining digits across words.
+        let digits: String = value.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() < 7 {
+            return false;
+        }
+        let mut run = String::new();
+        for c in text.chars().chain(std::iter::once('\n')) {
+            if c.is_ascii_digit() {
+                run.push(c);
+            } else if !matches!(c, ' ' | '\t' | '+' | '-' | '(' | ')' | '.') {
+                if run.contains(&digits)
+                    || (digits.len() > 10 && run.len() == 10 && digits.ends_with(&run))
+                {
+                    return true;
+                }
+                run.clear();
+            }
+        }
+        return false;
+    }
+    let needle = policy_words(value);
+    // Avoid rejecting unrelated short/generic words like "IT" or "A". For names,
+    // roles and affiliations require complete normalized word/phrase matches.
+    if needle.chars().count() < 3 {
+        return false;
+    }
+    if idx == 1 || idx == 2 {
+        // Generic jobs and organizations are legitimate subjects in other requests.
+        // Match them only as a signature line, labeled field, or a first-person claim.
+        return text.lines().any(|line| {
+            let words = policy_words(line);
+            words == needle
+                || words == format!("role {needle}")
+                || words == format!("job title {needle}")
+                || words == format!("company {needle}")
+                || words == format!("organization {needle}")
+                || has_any_phrase(
+                    &words,
+                    &[
+                        &format!("i am a {needle}"),
+                        &format!("i am an {needle}"),
+                        &format!("i work at {needle}"),
+                        &format!("i work for {needle}"),
+                        &format!("my company is {needle}"),
+                        &format!("my role is {needle}"),
+                    ],
+                )
+        });
+    }
+    let words = policy_words(text);
+    if (5..=7).contains(&idx) {
+        let reduced = value
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_start_matches("www.")
+            .trim_end_matches('/');
+        return has_any_phrase(&words, &[&needle, &policy_words(reduced)]);
+    }
+    has_any_phrase(&words, &[&needle])
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -943,19 +1383,145 @@ mod tests {
     fn personal_profile_is_strictly_opt_in_and_minimal() {
         let mut profile = PersonalProfile {
             share_with_ai: false,
-            full_name: "Devansh".to_string(),
-            linkedin: "https://linkedin.com/in/dev".to_string(),
-            email: "dev@example.com".to_string(),
+            full_name: "Synthetic Person".to_string(),
+            role: "Test engineer".to_string(),
+            company: "Example Studio".to_string(),
+            linkedin: "https://linkedin.com/in/synthetic".to_string(),
+            email: "sample@example.invalid".to_string(),
+            phone: "+91 90000 00000".to_string(),
             ..Default::default()
         };
-        assert_eq!(profile.minimal_context_for("Write an email draft"), None);
+        assert_eq!(profile.minimal_context_for("Add my email"), None);
         profile.share_with_ai = true;
-        let code_ctx = profile.minimal_context_for("Write the code for fibonacci");
-        assert!(code_ctx.is_none());
-        let email_ctx = profile.minimal_context_for("Write an email draft").unwrap();
-        assert!(email_ctx.contains("Devansh"));
-        assert!(email_ctx.contains("dev@example.com"));
-        assert!(email_ctx.contains("linkedin.com/in/dev"));
+        assert_eq!(profile.minimal_context_for("Write an email draft"), None);
+        assert_eq!(
+            profile.minimal_context_for("Write my email to my professor"),
+            None
+        );
+        assert_eq!(
+            profile.minimal_context_for("Write an email to my professor"),
+            None
+        );
+        assert_eq!(
+            profile.minimal_context_for("Write a checklist for my phone"),
+            None
+        );
+        assert_eq!(
+            profile.minimal_context_for("Write the code for fibonacci"),
+            None
+        );
+        assert_eq!(
+            profile
+                .access_for(
+                    "Draft an email",
+                    Some("Include subject, greeting and sign-off")
+                )
+                .context(&profile),
+            None
+        );
+        let email_ctx = profile
+            .minimal_context_for("Write a draft and include my email")
+            .unwrap();
+        assert_eq!(email_ctx, "- Email: sample@example.invalid");
+        assert_eq!(
+            profile.minimal_context_for("Add my signature").as_deref(),
+            Some("- Name: Synthetic Person")
+        );
+        assert_eq!(
+            profile
+                .minimal_context_for("Write in Hindi and add mera phone number")
+                .as_deref(),
+            Some("- Phone: +91 90000 00000")
+        );
+        assert!(profile
+            .access_for("Do not include my email", Some("Include my email"))
+            .context(&profile)
+            .is_none());
+        assert!(profile
+            .access_for("No personal details", Some("Include my signature"))
+            .context(&profile)
+            .is_none());
+    }
+
+    #[test]
+    fn profile_guard_keeps_spoken_literals_and_blocks_unauthorized_known_values() {
+        let profile = PersonalProfile {
+            share_with_ai: true,
+            full_name: "Synthetic Person".into(),
+            company: "Example Studio".into(),
+            email: "sample@example.invalid".into(),
+            phone: "+91 90000 00000".into(),
+            website: "https://example.invalid/site".into(),
+            ..Default::default()
+        };
+        let request = "Write an email";
+        let access = profile.access_for(request, None);
+        for disallowed in [
+            "Synthetic Person",
+            "SAMPLE@EXAMPLE.INVALID",
+            "(90000) 00000",
+            "example.invalid/site",
+            "Example Studio",
+        ] {
+            assert!(
+                access.unauthorized_value(&profile, disallowed, request),
+                "{disallowed}"
+            );
+        }
+        assert!(!access.unauthorized_value(&profile, "Thanks, [Your Name]", request));
+        let explicit = "Include the phone number +91 90000 00000.";
+        assert!(!access.unauthorized_value(&profile, "(90000) 00000", explicit));
+        let denied = "Do not include my phone +91 90000 00000";
+        assert!(profile.access_for(denied, None).unauthorized_value(
+            &profile,
+            "9000000000",
+            denied
+        ));
+        let off = PersonalProfile {
+            share_with_ai: false,
+            ..profile.clone()
+        };
+        let literal = "Write a reply from sample@example.invalid";
+        assert!(!off.access_for(literal, None).unauthorized_value(
+            &off,
+            "sample@example.invalid",
+            literal
+        ));
+        assert!(off.access_for("Write an email", None).unauthorized_value(
+            &off,
+            "sample@example.invalid",
+            "Write an email"
+        ));
+        assert_eq!(
+            profile
+                .access_for("Include only my name", Some("Include my email"))
+                .context(&profile)
+                .as_deref(),
+            Some("- Name: Synthetic Person")
+        );
+        assert_eq!(
+            profile.minimal_context_for("मेरा फ़ोन नंबर जोड़ो").as_deref(),
+            Some("- Phone: +91 90000 00000")
+        );
+        assert!(profile
+            .access_for(
+                "Do not include my email or phone",
+                Some("Include my contact details")
+            )
+            .context(&profile)
+            .is_none());
+        assert!(profile
+            .access_for(
+                "Don't include my email or phone",
+                Some("Include my contact details")
+            )
+            .has_denial());
+        let earlier = profile.access_for("Add my signature", None);
+        let now = profile
+            .access_for("Make it shorter without my signature", None)
+            .with_prior(earlier);
+        assert!(now.context(&profile).is_none());
+        assert!(now.unauthorized_value(&profile, "Synthetic Person", request));
     }
 
     #[test]

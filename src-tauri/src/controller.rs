@@ -122,10 +122,68 @@ struct FailedAudio {
     wav_bytes: Vec<u8>,
     duration_ms: u64,
     target_window: Option<TargetWindow>,
+    // If the user copies something during inference, that newer copy wins.
+    clipboard_sequence: Option<u32>,
     style_name: String,
     style_instruction: Option<String>,
     raw_only: bool,
     mode: VoiceMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionDeliveryRoute {
+    Suppress,
+    CopyOnly,
+    Insert,
+}
+
+fn action_delivery_route(
+    needs_clarification: bool,
+    auto_paste: bool,
+    has_verified_cursor: bool,
+) -> ActionDeliveryRoute {
+    if needs_clarification {
+        ActionDeliveryRoute::Suppress
+    } else if auto_paste && has_verified_cursor {
+        ActionDeliveryRoute::Insert
+    } else {
+        ActionDeliveryRoute::CopyOnly
+    }
+}
+
+// This single completion policy is shared by actual delivery and synthetic
+// tests. The callback represents a sequence-guarded clipboard copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionInsertOutcome {
+    RejectedBeforeInsert,
+    Unverified,
+    Pasted(win32_ops::PasteOutcome),
+}
+
+fn finish_action_delivery(
+    route: ActionDeliveryRoute,
+    result: Option<ActionInsertOutcome>,
+    copy: impl FnOnce() -> bool,
+) -> (bool, bool, bool) {
+    match route {
+        ActionDeliveryRoute::Suppress => (false, false, false),
+        ActionDeliveryRoute::CopyOnly => (false, copy(), false),
+        ActionDeliveryRoute::Insert => match result {
+            Some(ActionInsertOutcome::Pasted(win32_ops::PasteOutcome::Confirmed)) => {
+                (true, false, false)
+            }
+            Some(ActionInsertOutcome::Pasted(win32_ops::PasteOutcome::CopiedWithoutPaste)) => {
+                (false, true, false)
+            }
+            Some(ActionInsertOutcome::Pasted(win32_ops::PasteOutcome::AvailableOnClipboard)) => {
+                (false, true, true)
+            }
+            Some(ActionInsertOutcome::RejectedBeforeInsert) => (false, copy(), false),
+            // Never retry insertion on uncertain delivery; only copy if the
+            // sequence guard confirms the user's clipboard has not changed.
+            _ => (false, copy(), true),
+        },
+    }
 }
 
 const MAX_ACTION_MEMORY_TURNS: usize = 4;
@@ -978,9 +1036,12 @@ pub fn start_dictation_mode(app: &AppHandle, raw_only: bool) -> Result<(), Strin
 pub fn cancel_dictation(app: &AppHandle) {
     let state = app.state::<AppState>();
     let maybe_session = state.active.lock().ok().and_then(|mut g| g.take());
-    if let Some(session) = maybe_session {
-        session.recording.cancel();
-    }
+    let Some(session) = maybe_session else {
+        // A stale Cancel event after Stop must not unlock a second recording
+        // while the earlier reply is still being generated/injected.
+        return;
+    };
+    session.recording.cancel();
     state.set_phase(DictationPhase::Idle, None);
     overlay::set_mode(OverlayMode::Idle);
     emit_status(app);
@@ -999,14 +1060,30 @@ pub fn stop_and_process(app: AppHandle) {
 
     let cfg = state.get_settings();
     let client = state.http_client.clone();
-    // Capture the live focused external app at stop time (universal across all apps, never pinned to start window).
-    let live_target =
-        win32_ops::capture_foreground_window().filter(|w| win32_ops::is_external_window(w.hwnd));
-    let target_window = live_target.or_else(|| {
-        session
-            .target_window
-            .filter(|w| win32_ops::is_external_window(w.hwnd))
-    });
+    let is_action = session.mode == VoiceMode::Action && !session.raw_only;
+    let clipboard_sequence = if is_action {
+        win32_ops::clipboard_sequence()
+    } else {
+        None
+    };
+    // AI Action binds to the live verified editor at stop, not a stale start
+    // window. Missing/unknown cursor is copy-only. Other modes retain their
+    // previous behavior.
+    let target_window = if is_action {
+        if cfg.auto_paste {
+            win32_ops::capture_action_destination()
+        } else {
+            None
+        }
+    } else {
+        let live_target = win32_ops::capture_foreground_window()
+            .filter(|w| win32_ops::is_external_window(w.hwnd));
+        live_target.or_else(|| {
+            session
+                .target_window
+                .filter(|w| win32_ops::is_external_window(w.hwnd))
+        })
+    };
     let (style_name, style_instruction) = if let Some(ref tgt) = target_window {
         state
             .workspace
@@ -1061,6 +1138,7 @@ pub fn stop_and_process(app: AppHandle) {
             wav_bytes: audio.wav_bytes,
             duration_ms: audio.duration_ms,
             target_window,
+            clipboard_sequence,
             style_name,
             style_instruction,
             raw_only,
@@ -1084,7 +1162,7 @@ pub fn retry_last_dictation(app: AppHandle) {
     if current_phase == DictationPhase::Recording || current_phase == DictationPhase::Refining {
         return;
     }
-    let Some(payload) = state
+    let Some(mut payload) = state
         .last_failed_audio
         .lock()
         .ok()
@@ -1093,6 +1171,12 @@ pub fn retry_last_dictation(app: AppHandle) {
         return;
     };
 
+    // Explicit retry may occur minutes later. Do not insert a generated result
+    // into an editor/selection captured during the earlier failed attempt.
+    if payload.mode == VoiceMode::Action && !payload.raw_only {
+        payload.target_window = None;
+        payload.clipboard_sequence = win32_ops::clipboard_sequence();
+    }
     state.set_phase(DictationPhase::Refining, None);
     overlay::set_mode(OverlayMode::Refining);
     emit_status(&app);
@@ -1112,8 +1196,20 @@ pub fn retry_last_dictation(app: AppHandle) {
 
 pub fn discard_failed_audio(app: &AppHandle) {
     let state = app.state::<AppState>();
+    if matches!(
+        state
+            .phase
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(DictationPhase::Idle),
+        DictationPhase::Recording | DictationPhase::Refining
+    ) {
+        return;
+    }
     if let Ok(mut guard) = state.last_failed_audio.lock() {
-        *guard = None;
+        if guard.take().is_none() {
+            return;
+        }
     }
     state.set_phase(DictationPhase::Idle, None);
     overlay::set_mode(OverlayMode::Idle);
@@ -1649,22 +1745,49 @@ async fn process_audio_payload(
 
             let mut pasted = false;
             let mut copied_fallback = false;
-            if is_action && tx.needs_clarification {
-                // Never paste or overwrite clipboard when AI needs clarification; show beside pet.
-            } else if cfg.auto_paste {
-                let text_to_paste = if is_action {
-                    final_text.clone()
+            let mut paste_uncertain = false;
+            if is_action {
+                // Clarification and provider-blocked results share this route:
+                // no insertion, no clipboard writes, only the safe question.
+                let route = action_delivery_route(
+                    tx.needs_clarification,
+                    cfg.auto_paste,
+                    final_target.is_some(),
+                );
+                let sequence = payload.clipboard_sequence;
+                let copy = || win32_ops::copy_text_if_unchanged(&final_text, sequence).is_ok();
+                let result = if route == ActionDeliveryRoute::Insert {
+                    let text_to_paste = final_text.clone();
+                    let tgt = final_target.clone();
+                    let paste_res = tokio::task::spawn_blocking(move || {
+                        win32_ops::inject_action_text(&text_to_paste, tgt.as_ref(), sequence)
+                    })
+                    .await;
+                    Some(match paste_res {
+                        Ok(Ok(win32_ops::PasteOutcome::Unverified)) | Err(_) => {
+                            ActionInsertOutcome::Unverified
+                        }
+                        Ok(Ok(outcome)) => ActionInsertOutcome::Pasted(outcome),
+                        Ok(Err(_)) => ActionInsertOutcome::RejectedBeforeInsert,
+                    })
                 } else {
-                    pad_for_typing(&final_text)
+                    None
                 };
+                (pasted, copied_fallback, paste_uncertain) =
+                    finish_action_delivery(route, result, copy);
+            } else if cfg.auto_paste {
+                let text_to_paste = pad_for_typing(&final_text);
                 let tgt = final_target.clone();
                 let paste_res = tokio::task::spawn_blocking(move || {
-                    win32_ops::inject_text(&text_to_paste, tgt.as_ref(), is_action)
+                    win32_ops::inject_text(&text_to_paste, tgt.as_ref(), false)
                 })
                 .await;
                 match paste_res {
                     Ok(Ok(win32_ops::PasteOutcome::Confirmed)) => pasted = true,
-                    Ok(Ok(win32_ops::PasteOutcome::AvailableOnClipboard)) => copied_fallback = true,
+                    Ok(Ok(
+                        win32_ops::PasteOutcome::AvailableOnClipboard
+                        | win32_ops::PasteOutcome::CopiedWithoutPaste,
+                    )) => copied_fallback = true,
                     Ok(Ok(win32_ops::PasteOutcome::Unverified)) => {}
                     Ok(Err(_)) | Err(_) => {
                         copied_fallback = win32_ops::copy_text_to_clipboard(&final_text).is_ok();
@@ -1723,23 +1846,46 @@ async fn process_audio_payload(
             } else if copied_fallback {
                 st.set_phase(
                     DictationPhase::Idle,
-                    Some(
+                    Some(if is_action && !paste_uncertain {
+                        "Text copied. Click your text field and press Ctrl+V.".to_string()
+                    } else {
                         "Text copied. If it’s missing, click your text field and press Ctrl+V."
-                            .to_string(),
-                    ),
+                            .to_string()
+                    }),
                 );
                 if is_action {
-                    overlay::show_ai_reply("Copied · Ctrl+V if missing", &final_display);
+                    overlay::show_ai_reply(
+                        if paste_uncertain {
+                            "Paste not confirmed · copied"
+                        } else {
+                            "Copied · Ctrl+V"
+                        },
+                        &final_display,
+                    );
                 } else {
                     overlay::show_toast("Copied");
                 }
                 overlay::set_mode(OverlayMode::Idle);
             } else {
-                st.set_phase(DictationPhase::Idle, None);
+                st.set_phase(
+                    DictationPhase::Idle,
+                    if is_action && !pasted {
+                        Some(if paste_uncertain {
+                            "Paste not confirmed. Check the editor, then copy from history if needed."
+                                .to_string()
+                        } else {
+                            "Reply saved to history. Clipboard was unavailable or changed.".to_string()
+                        })
+                    } else {
+                        None
+                    },
+                );
                 if is_action {
                     overlay::show_ai_reply(
                         if pasted {
                             "AI Action · Pasted"
+                        } else if paste_uncertain {
+                            "Paste not confirmed · history"
                         } else {
                             "AI Action · Copy from history"
                         },
@@ -1936,6 +2082,89 @@ mod note_tests {
         assert_eq!(pad_for_typing("कल meeting"), " कल meeting ");
         assert_eq!(pad_for_typing("   "), "   ");
         assert_eq!(pad_for_typing(""), "");
+    }
+
+    #[test]
+    fn action_delivery_route_copies_without_verified_cursor_or_auto_paste() {
+        for (auto_paste, has_cursor) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(
+                action_delivery_route(false, auto_paste, has_cursor),
+                ActionDeliveryRoute::CopyOnly
+            );
+        }
+        assert_eq!(
+            action_delivery_route(false, true, true),
+            ActionDeliveryRoute::Insert
+        );
+        for auto_paste in [false, true] {
+            for has_cursor in [false, true] {
+                assert_eq!(
+                    action_delivery_route(true, auto_paste, has_cursor),
+                    ActionDeliveryRoute::Suppress
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn action_delivery_completion_uses_mock_copy_at_most_once() {
+        use std::cell::Cell;
+        let copies = Cell::new(0);
+        let record = || {
+            copies.set(copies.get() + 1);
+            true
+        };
+        for (auto_paste, cursor) in [(false, true), (true, false)] {
+            let route = action_delivery_route(false, auto_paste, cursor);
+            assert_eq!(
+                finish_action_delivery(route, None, record),
+                (false, true, false)
+            );
+        }
+        assert_eq!(copies.get(), 2);
+        assert_eq!(
+            finish_action_delivery(ActionDeliveryRoute::Suppress, None, record),
+            (false, false, false)
+        );
+        assert_eq!(
+            finish_action_delivery(
+                ActionDeliveryRoute::Insert,
+                Some(ActionInsertOutcome::Pasted(
+                    win32_ops::PasteOutcome::Confirmed
+                )),
+                record
+            ),
+            (true, false, false)
+        );
+        assert_eq!(
+            finish_action_delivery(
+                ActionDeliveryRoute::Insert,
+                Some(ActionInsertOutcome::Pasted(
+                    win32_ops::PasteOutcome::AvailableOnClipboard
+                )),
+                record
+            ),
+            (false, true, true)
+        );
+        assert_eq!(copies.get(), 2);
+        assert_eq!(
+            finish_action_delivery(
+                ActionDeliveryRoute::Insert,
+                Some(ActionInsertOutcome::Unverified),
+                record
+            ),
+            (false, true, true)
+        );
+        assert_eq!(copies.get(), 3);
+        // A newer user clipboard copy causes the guarded copy to decline.
+        assert_eq!(
+            finish_action_delivery(
+                ActionDeliveryRoute::Insert,
+                Some(ActionInsertOutcome::Unverified),
+                || false
+            ),
+            (false, false, true)
+        );
     }
 
     #[test]

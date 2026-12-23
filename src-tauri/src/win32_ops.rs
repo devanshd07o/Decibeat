@@ -9,6 +9,21 @@ pub struct TargetWindow {
     pub title: String,
     pub process_id: u32,
     pub focused_control: isize,
+    // Captured only for AI Action: the precise editor and selection at stop time.
+    action_cursor: Option<ActionCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActionCursor {
+    Native {
+        start: u32,
+        end: u32,
+    },
+    Accessible {
+        runtime_id: Vec<i32>,
+        start: i32,
+        end: i32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,11 +31,13 @@ pub enum PasteOutcome {
     Confirmed,
     Unverified,
     AvailableOnClipboard,
+    CopiedWithoutPaste,
 }
 
 fn same_destination(target: &TargetWindow, hwnd: isize, pid: u32, control: isize) -> bool {
     pid != 0
         && hwnd != 0
+        && control != 0
         && target.hwnd == hwnd
         && target.process_id == pid
         && target.focused_control == control
@@ -82,7 +99,7 @@ pub fn hotkey_conflicts() -> Vec<String> {
 #[cfg(windows)]
 mod platform {
     use std::ptr;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -91,8 +108,8 @@ mod platform {
         GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND,
     };
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, SetClipboardData,
+        CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
+        GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -110,7 +127,7 @@ mod platform {
         PostThreadMessageW, GUITHREADINFO, MSG, WM_APP, WM_HOTKEY, WM_QUIT,
     };
 
-    use super::{HotkeyAction, HotkeyBindings, TargetWindow};
+    use super::{ActionCursor, HotkeyAction, HotkeyBindings, TargetWindow};
 
     const CF_UNICODETEXT: u32 = 13;
     const HOTKEY_ID_REFINED: i32 = 1;
@@ -276,7 +293,96 @@ mod platform {
             title,
             process_id,
             focused_control,
+            action_cursor: None,
         })
+    }
+
+    // Do not fall back to a stale recording-start cursor for a generated reply.
+    pub fn capture_action_destination() -> Option<TargetWindow> {
+        let mut target = capture_foreground_window()?;
+        if !is_external_window(target.hwnd) || target.focused_control == 0 {
+            return None;
+        }
+        // The native selection query has a Win32 timeout; accessible queries
+        // use the same bounded, read-only worker at capture and injection time.
+        target.action_cursor = Some(capture_action_cursor(&target)?);
+        let current = unsafe { GetForegroundWindow() };
+        let (pid, control) = focus_identity(current);
+        super::same_destination(&target, current.0 as isize, pid, control).then_some(target)
+    }
+
+    fn capture_action_cursor(target: &TargetWindow) -> Option<ActionCursor> {
+        let field = HWND(target.focused_control as *mut std::ffi::c_void);
+        match native_editable(field) {
+            Some(true) => {
+                let (start, end) = edit_selection(field)?;
+                Some(ActionCursor::Native { start, end })
+            }
+            Some(false) => None,
+            None => {
+                let pid = target.process_id;
+                bounded_accessibility_probe(move || accessible_cursor(pid)).flatten()
+            }
+        }
+    }
+
+    // UIA calls across processes cannot always be cancelled. Never let one
+    // stalled provider hold Refining indefinitely, and never accumulate
+    // detached threads. A stalled probe temporarily disables only accessible
+    // automatic insertion; the native path and copy-only fallback still work.
+    // These workers ONLY observe, never inject or modify the clipboard.
+    static UIA_PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+    fn bounded_accessibility_probe<T: Send + 'static>(
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if UIA_PROBE_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        struct ProbeGuard;
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                UIA_PROBE_RUNNING.store(false, Ordering::Release);
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("decibeat-uia-probe".into())
+            .spawn(move || {
+                let guard = ProbeGuard;
+                let result = operation();
+                // Release before publishing so the next normal check can start.
+                drop(guard);
+                let _ = tx.send(result);
+            });
+        if worker.is_err() {
+            UIA_PROBE_RUNNING.store(false, Ordering::Release);
+            return None;
+        }
+        rx.recv_timeout(Duration::from_millis(700)).ok()
+    }
+
+    pub fn clipboard_sequence() -> Option<u32> {
+        Some(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    // A later user copy wins. Sequence checking occurs while the clipboard is
+    // open, not in a separate, racy check before writing.
+    pub fn copy_text_if_unchanged(text: &str, sequence: Option<u32>) -> Result<(), String> {
+        if text.trim().is_empty() || text.contains('\0') {
+            return Err("Invalid text.".into());
+        }
+        let expected = sequence.ok_or("Clipboard identity unavailable.")?;
+        write_clipboard_utf16(
+            &super::windows_lines(text)
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+            Some(expected),
+        )
+        .map(|_| ())
     }
 
     pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
@@ -324,6 +430,68 @@ mod platform {
             })();
             let _ = CloseClipboard();
             result
+        }
+    }
+
+    // Temporary Action paste must preserve the prior clipboard. Rich data cannot
+    // be reconstructed from a Unicode string, so use copy-only instead of
+    // temporarily replacing such a clipboard and falsely claiming restoration.
+    enum ClipboardSnapshot {
+        Empty,
+        Plain(Vec<u16>),
+    }
+
+    fn recoverable_clipboard() -> Result<ClipboardSnapshot, String> {
+        let count = unsafe {
+            OpenClipboard(None).map_err(|_| "Clipboard is busy.")?;
+            let count = CountClipboardFormats();
+            let mut format = 0;
+            let mut plain = true;
+            loop {
+                format = EnumClipboardFormats(format);
+                if format == 0 {
+                    break;
+                }
+                // CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE.
+                if !matches!(format, 1 | 7 | 13 | 16) {
+                    plain = false;
+                    break;
+                }
+            }
+            let _ = CloseClipboard();
+            if !plain {
+                return Err("Clipboard has non-text formats.".into());
+            }
+            count
+        };
+        if count == 0 {
+            Ok(ClipboardSnapshot::Empty)
+        } else {
+            read_clipboard_utf16()
+                .map(ClipboardSnapshot::Plain)
+                .ok_or_else(|| "Clipboard text is unavailable.".into())
+        }
+    }
+
+    fn restore_action_clipboard(previous: ClipboardSnapshot, sequence: u32) {
+        match previous {
+            ClipboardSnapshot::Plain(prev) => {
+                let _ = write_clipboard_utf16(&prev, Some(sequence));
+            }
+            ClipboardSnapshot::Empty => unsafe {
+                let owner = crate::overlay::clipboard_owner();
+                let mut pid = 0;
+                if !owner.0.is_null()
+                    && GetWindowThreadProcessId(owner, Some(&mut pid)) != 0
+                    && pid == std::process::id()
+                    && OpenClipboard(Some(owner)).is_ok()
+                {
+                    if GetClipboardSequenceNumber() == sequence {
+                        let _ = EmptyClipboard();
+                    }
+                    let _ = CloseClipboard();
+                }
+            },
         }
     }
 
@@ -418,8 +586,139 @@ mod platform {
         Ok(())
     }
 
+    // Runtime identity distinguishes fields in browser/modern apps that share an
+    // HWND. Copy the COM SAFEARRAY safely and destroy it on every path.
+    fn runtime_id(
+        field: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    ) -> Option<Vec<i32>> {
+        use windows::Win32::System::Com::SAFEARRAY;
+        #[link(name = "oleaut32")]
+        unsafe extern "system" {
+            #[link_name = "SafeArrayGetElement"]
+            fn safe_array_get_element(
+                array: *mut SAFEARRAY,
+                index: *const i32,
+                value: *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT;
+            #[link_name = "SafeArrayDestroy"]
+            fn safe_array_destroy(array: *mut SAFEARRAY) -> windows::core::HRESULT;
+        }
+        struct OwnedArray(*mut SAFEARRAY);
+        impl Drop for OwnedArray {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = safe_array_destroy(self.0);
+                }
+            }
+        }
+        unsafe {
+            let array = field.GetRuntimeId().ok()?;
+            if array.is_null() {
+                return None;
+            }
+            let _owned = OwnedArray(array);
+            let header = &*array;
+            if header.cDims != 1 || header.cbElements != 4 {
+                return None;
+            }
+            let bound = header.rgsabound[0];
+            if !(1..=128).contains(&bound.cElements) {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(bound.cElements as usize);
+            for offset in 0..bound.cElements {
+                let index = bound.lLbound.checked_add(offset as i32)?;
+                let mut value = 0i32;
+                safe_array_get_element(array, &index, (&mut value as *mut i32).cast())
+                    .ok()
+                    .ok()?;
+                parts.push(value);
+            }
+            Some(parts)
+        }
+    }
+
+    // Neither field contents nor names are saved. A usable accessible cursor
+    // requires explicit text-editability and a single measurable selection.
+    fn accessible_cursor(pid: u32) -> Option<ActionCursor> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::*;
+        use windows::Win32::UI::Accessibility::*;
+        struct Apartment(bool);
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() }
+                }
+            }
+        }
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            let _apartment = Apartment(hr.is_ok());
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let field = automation.GetFocusedElement().ok()?;
+            if field.CurrentProcessId().ok()? as u32 != pid
+                || field.CurrentIsPassword().ok()?.as_bool()
+                || !field.CurrentIsEnabled().ok()?.as_bool()
+                || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
+            {
+                return None;
+            }
+            let value: IUIAutomationValuePattern =
+                field.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            if value.CurrentIsReadOnly().ok()?.as_bool() {
+                return None;
+            }
+            let pattern: IUIAutomationTextPattern =
+                field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let selections = pattern.GetSelection().ok()?;
+            if selections.Length().ok()? != 1 {
+                return None;
+            }
+            let range = selections.GetElement(0).ok()?;
+            let document = pattern.DocumentRange().ok()?;
+            // UIA reports characters moved; unlike GetText(-1), this reads no
+            // unrelated editor content. Unknown/truncated offsets fail closed.
+            const CAP: i32 = 1_000_000;
+            let offset = |endpoint| -> Option<i32> {
+                let copy = range.Clone().ok()?;
+                let already_at_start = copy
+                    .CompareEndpoints(endpoint, &document, TextPatternRangeEndpoint_Start)
+                    .ok()?
+                    == 0;
+                let moved = copy
+                    .MoveEndpointByUnit(endpoint, TextUnit_Character, -CAP)
+                    .ok()?;
+                if moved > 0 || moved <= -CAP || (moved == 0 && !already_at_start) {
+                    return None;
+                }
+                if copy
+                    .CompareEndpoints(endpoint, &document, TextPatternRangeEndpoint_Start)
+                    .ok()?
+                    != 0
+                {
+                    return None;
+                }
+                Some(-moved)
+            };
+            Some(ActionCursor::Accessible {
+                runtime_id: runtime_id(&field)?,
+                start: offset(TextPatternRangeEndpoint_Start)?,
+                end: offset(TextPatternRangeEndpoint_End)?,
+            })
+        }
+    }
+
     // Check only the expected span immediately before the caret. Never log editor content.
-    fn matches_paste(text: &str, protected: &mut bool) -> Option<bool> {
+    fn matches_paste(
+        text: &str,
+        protected: &mut bool,
+        expected_runtime: Option<&[i32]>,
+    ) -> Option<bool> {
         use windows::Win32::System::Com::*;
         use windows::Win32::UI::Accessibility::*;
         struct Apartment;
@@ -437,6 +736,11 @@ mod platform {
             if field.CurrentIsPassword().ok()?.as_bool() {
                 *protected = true;
                 return None;
+            }
+            if let Some(expected) = expected_runtime {
+                if runtime_id(&field)?.as_slice() != expected {
+                    return None;
+                }
             }
             let pattern: IUIAutomationTextPattern =
                 field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
@@ -456,6 +760,24 @@ mod platform {
                     == text.replace("\r\n", "\n").replace('\r', "\n"),
             )
         }
+    }
+
+    // Action's clipboard-backed path also bounds preflight and post-paste
+    // verification. No actual input operation ever runs on the probe worker.
+    fn action_matches_paste(
+        text: &str,
+        protected: &mut bool,
+        expected_runtime: Option<&[i32]>,
+    ) -> Option<bool> {
+        let text = text.to_owned();
+        let expected = expected_runtime.map(<[i32]>::to_vec);
+        let (matched, password) = bounded_accessibility_probe(move || {
+            let mut password = false;
+            let matched = matches_paste(&text, &mut password, expected.as_deref());
+            (matched, password)
+        })?;
+        *protected = password;
+        matched
     }
 
     // Edit and RichEdit accept Unicode replacements directly, without a clipboard
@@ -493,11 +815,9 @@ mod platform {
         (start != u32::MAX && end != u32::MAX).then_some((start, end))
     }
 
-    fn native_edit(
-        edit: HWND,
-        text: &str,
-        focused: impl Fn() -> bool,
-    ) -> Option<Result<super::PasteOutcome, String>> {
+    // None = a different control implementation, Some(false) = known protected
+    // or read-only edit. Never fall through from the latter to global Ctrl+V.
+    fn native_editable(edit: HWND) -> Option<bool> {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongW, ES_PASSWORD, ES_READONLY, GWL_STYLE, WS_DISABLED,
         };
@@ -517,24 +837,65 @@ mod platform {
             return None;
         }
         let style = unsafe { GetWindowLongW(edit, GWL_STYLE) };
-        if style & (ES_PASSWORD | ES_READONLY | WS_DISABLED.0 as i32) != 0 {
+        Some(style & (ES_PASSWORD | ES_READONLY | WS_DISABLED.0 as i32) == 0)
+    }
+
+    #[cfg(test)]
+    fn native_edit(
+        edit: HWND,
+        text: &str,
+        focused: impl Fn() -> bool,
+    ) -> Option<Result<super::PasteOutcome, String>> {
+        native_edit_expected(edit, text, focused, None)
+    }
+
+    fn native_edit_expected(
+        edit: HWND,
+        text: &str,
+        focused: impl Fn() -> bool,
+        expected_selection: Option<(u32, u32)>,
+    ) -> Option<Result<super::PasteOutcome, String>> {
+        if !native_editable(edit)? {
             return Some(Err("The selected field cannot receive text.".into()));
         }
-        let (start, _) = edit_selection(edit)?;
+        let (start, end) = edit_selection(edit)?;
+        if expected_selection.is_some_and(|original| original != (start, end)) {
+            return Some(Err("The editor selection changed.".into()));
+        }
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         if !focused() {
             return Some(Err("Destination changed.".into()));
         }
+        // Recheck position after the foreground check; a click within the same
+        // editor must not redirect a generated reply to the new selection.
+        if expected_selection.is_some() && edit_selection(edit) != expected_selection {
+            return Some(Err("The editor selection changed.".into()));
+        }
+        // EM_GETSEL is an external query: recheck foreground after it returns.
+        if expected_selection.is_some() && !focused() {
+            return Some(Err("Destination changed.".into()));
+        }
         if edit_message(edit, EM_REPLACESEL, 1, wide.as_ptr() as isize).is_none() {
-            return Some(Err("Windows could not confirm the edit.".into()));
+            return Some(if expected_selection.is_some() {
+                Ok(super::PasteOutcome::Unverified)
+            } else {
+                Err("Windows could not confirm the edit.".into())
+            });
+        }
+        // The message may already have been delivered. Loss of focus now is
+        // unconfirmed, never a reason to send the same text again.
+        if expected_selection.is_some() && !focused() {
+            return Some(Ok(super::PasteOutcome::Unverified));
         }
         let expected = (wide.len() - 1) as u32;
         let normalized = expected - text.matches("\r\n").count() as u32;
         let accepted = edit_selection(edit).is_some_and(|(a, b)| {
             a == b && (a == start.saturating_add(expected) || a == start.saturating_add(normalized))
-        });
+        }) && (expected_selection.is_none() || focused());
         Some(if accepted {
             Ok(super::PasteOutcome::Confirmed)
+        } else if expected_selection.is_some() {
+            Ok(super::PasteOutcome::Unverified)
         } else {
             Err("The editor did not confirm the full reply.".into())
         })
@@ -544,6 +905,7 @@ mod platform {
         text: &str,
         target: Option<&TargetWindow>,
         action: bool,
+        expected_clipboard_sequence: Option<u32>,
     ) -> Result<super::PasteOutcome, String> {
         use super::PasteOutcome;
         if text.is_empty() || text.contains('\0') {
@@ -564,14 +926,47 @@ mod platform {
         }
         let text = super::windows_lines(text);
         let field = HWND(win.focused_control as *mut std::ffi::c_void);
-        if let Some(result) = native_edit(field, &text, focused) {
-            return result;
+        let cursor = if action {
+            Some(
+                win.action_cursor
+                    .as_ref()
+                    .ok_or("No verified editor cursor.")?,
+            )
+        } else {
+            None
+        };
+        let expected_native = match cursor {
+            Some(ActionCursor::Native { start, end }) => Some((*start, *end)),
+            _ => None,
+        };
+        if !action || expected_native.is_some() {
+            if let Some(result) = native_edit_expected(field, &text, focused, expected_native) {
+                return result;
+            }
+            if action {
+                return Err("The native editor is no longer available.".into());
+            }
         }
-
+        let expected_runtime = match cursor {
+            Some(ActionCursor::Accessible { runtime_id, .. }) => Some(runtime_id.as_slice()),
+            _ => None,
+        };
+        // Be conservative when UIA can't establish a usable text field. The
+        // caller can put a safe generated result on the clipboard for manual paste.
+        let cursor_still_matches = || {
+            focused() && (!action || (capture_action_cursor(win).as_ref() == cursor && focused()))
+        };
+        if action && !cursor_still_matches() {
+            return Err("Destination or selection changed.".into());
+        }
         let mut protected = false;
-        let before = matches_paste(&text, &mut protected);
-        if protected {
-            return Err("Protected input.".into());
+        let before = if action {
+            action_matches_paste(&text, &mut protected, expected_runtime)
+        } else {
+            matches_paste(&text, &mut protected, expected_runtime)
+        };
+        if protected || (action && before != Some(false)) {
+            return Err("No unambiguous editable destination.".into());
         }
         // Wait for a stop shortcut to be released instead of synthesizing key-up
         // events for keys the user is holding.
@@ -586,12 +981,37 @@ mod platform {
             }
             thread::sleep(Duration::from_millis(15));
         }
-        if !focused() || modifiers_down() {
+        if !cursor_still_matches() || modifiers_down() {
             return Err("Destination or shortcut changed.".into());
         }
-        let previous = read_clipboard_utf16();
-        let seq = write_clipboard_utf16(&text.encode_utf16().collect::<Vec<_>>(), None)?;
-        if !focused() || modifiers_down() || unsafe { GetClipboardSequenceNumber() } != seq {
+        let previous_action = if action {
+            Some(recoverable_clipboard()?)
+        } else {
+            None
+        };
+        let previous = if action { None } else { read_clipboard_utf16() };
+        let expected_sequence = if action {
+            Some(expected_clipboard_sequence.ok_or("Clipboard identity unavailable.")?)
+        } else {
+            None
+        };
+        let seq =
+            write_clipboard_utf16(&text.encode_utf16().collect::<Vec<_>>(), expected_sequence)?;
+        // Check the same cursor *after* preparing the clipboard, immediately
+        // before the sole Ctrl+V dispatch.
+        if !cursor_still_matches()
+            || modifiers_down()
+            || unsafe { GetClipboardSequenceNumber() } != seq
+            || !focused()
+        {
+            if action {
+                return Ok(if unsafe { GetClipboardSequenceNumber() } == seq {
+                    PasteOutcome::CopiedWithoutPaste
+                } else {
+                    // User copied newer data; the caller must not overwrite it.
+                    PasteOutcome::Unverified
+                });
+            }
             if let Some(prev) = previous {
                 let _ = write_clipboard_utf16(&prev, Some(seq));
             }
@@ -605,7 +1025,12 @@ mod platform {
                 if !focused() {
                     break;
                 }
-                if matches_paste(&text, &mut protected) == Some(true) && focused() {
+                let matched = if action {
+                    action_matches_paste(&text, &mut protected, expected_runtime)
+                } else {
+                    matches_paste(&text, &mut protected, expected_runtime)
+                };
+                if matched == Some(true) && focused() {
                     confirmed = true;
                     break;
                 }
@@ -620,7 +1045,13 @@ mod platform {
                 PasteOutcome::Unverified
             });
         }
-        if let Some(prev) = previous {
+        if let Some(snapshot) = previous_action {
+            // Only confirmed Action reaches here; leave a later user copy alone.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(650));
+                restore_action_clipboard(snapshot, seq);
+            });
+        } else if let Some(prev) = previous {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(650));
                 if unsafe { GetClipboardSequenceNumber() } == seq {
@@ -642,6 +1073,7 @@ mod platform {
             process_id: 22,
             focused_control: 33,
             title: String::new(),
+            action_cursor: None,
         };
         assert!(super::same_destination(&original, 11, 22, 33));
         for (w, p, c) in [
@@ -653,6 +1085,59 @@ mod platform {
         ] {
             assert!(!super::same_destination(&original, w, p, c));
         }
+        let mut missing = original.clone();
+        missing.focused_control = 0;
+        assert!(!super::same_destination(&missing, 11, 22, 0));
+    }
+
+    #[test]
+    fn bounded_uia_probe_refuses_second_worker_when_provider_stalls() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let first = bounded_accessibility_probe(move || {
+            let _ = blocked.recv();
+            1
+        });
+        assert_eq!(first, None);
+        // The first probe is still blocked and the second operation must not run.
+        assert_eq!(
+            bounded_accessibility_probe(|| panic!("second probe ran")),
+            None::<()>
+        );
+        release.send(()).unwrap();
+        for _ in 0..100 {
+            if !UIA_PROBE_RUNNING.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The worker can recover after the external provider eventually returns.
+        assert_eq!(bounded_accessibility_probe(|| 2), Some(2));
+    }
+
+    #[test]
+    fn accessible_cursor_distinguishes_fields_and_selections_sharing_hwnd() {
+        let original = ActionCursor::Accessible {
+            runtime_id: vec![1, 2, 3],
+            start: 2,
+            end: 2,
+        };
+        assert_eq!(original, original.clone());
+        assert_ne!(
+            original,
+            ActionCursor::Accessible {
+                runtime_id: vec![1, 2, 4],
+                start: 2,
+                end: 2
+            },
+        );
+        assert_ne!(
+            original,
+            ActionCursor::Accessible {
+                runtime_id: vec![1, 2, 3],
+                start: 1,
+                end: 4
+            },
+        );
     }
 
     #[test]
@@ -797,6 +1282,22 @@ mod platform {
         assert_eq!(email, "Hello team,\r\nमीटिंग कल है।\r\nThanks!");
         assert!(native_edit(edit, &email, || false).unwrap().is_err());
         assert_eq!(read(), "before|after");
+        assert!(native_edit_expected(edit, &email, || true, Some((0, 0)))
+            .unwrap()
+            .is_err());
+        assert_eq!(read(), "before|after");
+        // Simulate losing foreground during the second native selection check.
+        let calls = std::cell::Cell::new(0);
+        let focus_until_selection_check = || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        };
+        assert!(
+            native_edit_expected(edit, &email, focus_until_selection_check, Some((7, 7)))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(read(), "before|after");
         assert_eq!(
             native_edit(edit, &email, || true),
             Some(Ok(super::PasteOutcome::Confirmed))
@@ -808,10 +1309,23 @@ mod platform {
             Some(Ok(super::PasteOutcome::Confirmed))
         );
         assert_eq!(read(), format!("Intro|{email}after"));
+        // Simulate foreground loss just after dispatch. The fixture receives
+        // the text exactly once, but the returned outcome must be unverified.
+        edit_message(edit, EM_SETSEL, 0, 0).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let focus_through_dispatch = || {
+            calls.set(calls.get() + 1);
+            calls.get() <= 2
+        };
+        assert_eq!(
+            native_edit_expected(edit, "!", focus_through_dispatch, Some((0, 0))),
+            Some(Ok(super::PasteOutcome::Unverified))
+        );
+        assert_eq!(read(), format!("!Intro|{email}after"));
         const EM_SETREADONLY: u32 = 0xcf;
         edit_message(edit, EM_SETREADONLY, 1, 0).unwrap();
         assert!(native_edit(edit, "blocked", || true).unwrap().is_err());
-        assert_eq!(read(), format!("Intro|{email}after"));
+        assert_eq!(read(), format!("!Intro|{email}after"));
         unsafe { DestroyWindow(edit).unwrap() };
     }
 
@@ -1070,6 +1584,18 @@ mod platform {
         false
     }
 
+    pub fn capture_action_destination() -> Option<TargetWindow> {
+        None
+    }
+
+    pub fn clipboard_sequence() -> Option<u32> {
+        None
+    }
+
+    pub fn copy_text_if_unchanged(_text: &str, _sequence: Option<u32>) -> Result<(), String> {
+        Err("Clipboard copy is currently implemented on Windows only".to_string())
+    }
+
     pub fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
         Err("Clipboard copy is currently implemented on Windows only".to_string())
     }
@@ -1082,6 +1608,7 @@ mod platform {
         _text: &str,
         _target: Option<&TargetWindow>,
         _action: bool,
+        _expected_clipboard_sequence: Option<u32>,
     ) -> Result<super::PasteOutcome, String> {
         Err("Native text injection is currently implemented on Windows only".to_string())
     }
@@ -1108,6 +1635,18 @@ pub fn is_external_window(raw_hwnd: isize) -> bool {
     platform::is_external_window(raw_hwnd)
 }
 
+pub fn capture_action_destination() -> Option<TargetWindow> {
+    platform::capture_action_destination()
+}
+
+pub fn clipboard_sequence() -> Option<u32> {
+    platform::clipboard_sequence()
+}
+
+pub fn copy_text_if_unchanged(text: &str, sequence: Option<u32>) -> Result<(), String> {
+    platform::copy_text_if_unchanged(text, sequence)
+}
+
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     platform::copy_text_to_clipboard(text)
 }
@@ -1121,7 +1660,15 @@ pub fn inject_text(
     target: Option<&TargetWindow>,
     action: bool,
 ) -> Result<PasteOutcome, String> {
-    platform::inject_text(text, target, action)
+    platform::inject_text(text, target, action, None)
+}
+
+pub fn inject_action_text(
+    text: &str,
+    target: Option<&TargetWindow>,
+    expected_clipboard_sequence: Option<u32>,
+) -> Result<PasteOutcome, String> {
+    platform::inject_text(text, target, true, expected_clipboard_sequence)
 }
 
 pub fn spawn_hotkey_listener<F>(initial: HotkeyBindings, on_trigger: F) -> Result<(), String>

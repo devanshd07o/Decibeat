@@ -231,7 +231,7 @@ export function StudioView({
             <div className="autofill-copy">
               <span className="autofill-label">Auto-fill profile in AI Action</span>
               <span className="meta-line">
-                {workspace.profile?.shareWithAi ? "On · Uses matching fields only" : "Off · Uses placeholders"}
+                {workspace.profile?.shareWithAi ? "On · Uses explicitly requested fields only" : "Off · Uses placeholders"}
                 {" · "}
                 <button type="button" className="btn-link autofill-link" onClick={() => onOpenView("action")}>Edit</button>
                 {" · "}
