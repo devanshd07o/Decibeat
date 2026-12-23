@@ -28,10 +28,12 @@ pub struct BootstrapPayload {
     pub capabilities: Capabilities,
     pub status: DictationStatus,
     pub workspace: WorkspaceSnapshot,
+    pub auth: crate::auth::AuthStatus,
     pub available_gemini_models: Vec<String>,
     pub available_groq_models: Vec<String>,
     pub available_speech_models: Vec<String>,
     pub available_hotkeys: Vec<String>,
+    pub hotkey_conflicts: Vec<String>,
     pub taskbar_edge: Option<crate::settings::HandleEdge>,
 }
 
@@ -56,6 +58,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> BootstrapPay
         capabilities: state.compute_capabilities(),
         status: state.get_status(),
         workspace: state.workspace_snapshot(),
+        auth: crate::auth::status(),
         available_gemini_models: ALLOWED_GEMINI_MODELS
             .iter()
             .map(|s| (*s).to_string())
@@ -64,6 +67,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> BootstrapPay
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        hotkey_conflicts: win32_ops::hotkey_conflicts(),
         available_hotkeys: ALLOWED_HOTKEYS.iter().map(|s| (*s).to_string()).collect(),
         available_speech_models: crate::settings::GROQ_SPEECH_MODELS
             .iter()
@@ -74,35 +78,35 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> BootstrapPay
 }
 
 #[tauri::command]
+pub fn get_hotkey_conflicts() -> Vec<String> {
+    win32_ops::hotkey_conflicts()
+}
+
+#[tauri::command]
 pub fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let prev = state.get_settings();
-    let saved = state.update_settings(settings)?;
+    let old_keys = win32_ops::HotkeyBindings::from(&prev);
+    let requested = win32_ops::HotkeyBindings::from(&settings);
+    let changing = requested != old_keys;
+    if changing {
+        if requested != win32_ops::HotkeyBindings::from(&settings.clone().sanitize()) {
+            return Err("Choose a different shortcut for each action.".into());
+        }
+        win32_ops::rebind_hotkeys(requested)?;
+    }
+    let saved = state.update_settings(settings).inspect_err(|_| {
+        if changing {
+            let _ = win32_ops::rebind_hotkeys(old_keys);
+        }
+    })?;
 
     overlay::set_pet_size(saved.pet_size);
     if saved.pet_size != prev.pet_size {
         overlay::refresh();
-    }
-    if saved.hotkey != prev.hotkey
-        || saved.raw_hotkey != prev.raw_hotkey
-        || saved.toggle_lang_hotkey != prev.toggle_lang_hotkey
-        || saved.cycle_lang_hotkey != prev.cycle_lang_hotkey
-        || saved.mode_dictate_hotkey != prev.mode_dictate_hotkey
-        || saved.mode_action_hotkey != prev.mode_action_hotkey
-        || saved.mode_control_hotkey != prev.mode_control_hotkey
-    {
-        win32_ops::rebind_hotkeys(win32_ops::HotkeyBindings {
-            refined: saved.hotkey.clone(),
-            raw: saved.raw_hotkey.clone(),
-            toggle_lang: saved.toggle_lang_hotkey.clone(),
-            cycle_lang: saved.cycle_lang_hotkey.clone(),
-            mode_dictate: saved.mode_dictate_hotkey.clone(),
-            mode_action: saved.mode_action_hotkey.clone(),
-            mode_control: saved.mode_control_hotkey.clone(),
-        });
     }
     controller::emit_capabilities(&app);
     if saved.overlay_enabled != prev.overlay_enabled {
@@ -129,14 +133,32 @@ pub fn save_settings(
 }
 
 #[tauri::command]
-pub fn save_api_keys(
+pub async fn save_api_keys(
     app: AppHandle,
+    state: State<'_, AppState>,
     provider: crate::models::Provider,
     raw_keys: String,
 ) -> Result<VaultStatus, String> {
+    if provider == crate::models::Provider::Gemini {
+        let keys = vault::parse_api_keys(&raw_keys);
+        if keys.is_empty() {
+            return Err("Paste your Gemini API key.".into());
+        }
+        let model = state.get_settings().primary_model;
+        let result =
+            providers::test_connection(&state.http_client, &keys, "input", &model, "gemini").await;
+        if !result.ok {
+            return Err(result.message);
+        }
+    }
     vault::save_provider(provider, &raw_keys)?;
     controller::emit_capabilities(&app);
     Ok(vault::status())
+}
+
+#[tauri::command]
+pub fn get_key_status() -> VaultStatus {
+    vault::status()
 }
 
 #[tauri::command]
@@ -276,6 +298,175 @@ pub fn upsert_style(
 #[tauri::command]
 pub fn delete_style(state: State<'_, AppState>, id: u64) -> Result<WorkspaceSnapshot, String> {
     state.delete_style(id)
+}
+
+#[tauri::command]
+pub fn upsert_note(
+    state: State<'_, AppState>,
+    id: Option<u64>,
+    title: String,
+    body: String,
+    tags: Vec<String>,
+    pinned: bool,
+) -> Result<WorkspaceSnapshot, String> {
+    state.upsert_note(id, title, body, tags, pinned)
+}
+
+#[tauri::command]
+pub fn toggle_note_pin(state: State<'_, AppState>, id: u64) -> Result<WorkspaceSnapshot, String> {
+    state.toggle_note_pin(id)
+}
+
+#[tauri::command]
+pub fn delete_note(state: State<'_, AppState>, id: u64) -> Result<WorkspaceSnapshot, String> {
+    state.delete_note(id)
+}
+
+#[tauri::command]
+pub fn search_installed_apps(
+    query: String,
+) -> Result<Vec<crate::computer_use::apps::DiscoveredApp>, String> {
+    if !crate::auth::is_signed_in() {
+        return Err("Sign in to Control to search apps.".into());
+    }
+    Ok(crate::computer_use::apps::search_installed_apps(&query, 24))
+}
+
+#[tauri::command]
+pub fn add_custom_app(
+    state: State<'_, AppState>,
+    name: String,
+    alias: String,
+    target: String,
+    category: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.add_custom_app(name, alias, target, category)
+}
+
+#[tauri::command]
+pub fn delete_custom_app(state: State<'_, AppState>, id: u64) -> Result<WorkspaceSnapshot, String> {
+    state.delete_custom_app(id)
+}
+
+#[tauri::command]
+pub fn launch_custom_app(state: State<'_, AppState>, id: u64) -> Result<String, String> {
+    state.launch_custom_app(id)
+}
+
+#[tauri::command]
+pub fn auth_status() -> crate::auth::AuthStatus {
+    crate::auth::status()
+}
+
+#[tauri::command]
+pub async fn auth_sign_in(app: AppHandle) -> Result<crate::auth::AuthStatus, String> {
+    let st = crate::auth::sign_in().await?;
+    #[cfg(desktop)]
+    {
+        use tauri::Emitter;
+        let _ = crate::show_dashboard(&app, "control");
+        let _ = app.emit("decibeat://navigate", "control");
+    }
+    controller::emit_auth(&app, st.clone());
+    controller::emit_capabilities(&app);
+    Ok(st)
+}
+
+#[tauri::command]
+pub fn auth_sign_out(app: AppHandle) -> crate::auth::AuthStatus {
+    let st = crate::auth::sign_out();
+    controller::clear_pending_control(&app);
+    let state = app.state::<AppState>();
+    if let Some(cfg) = state.reconcile_active_mode() {
+        controller::emit_settings(&app, cfg);
+    }
+    controller::emit_auth(&app, st.clone());
+    controller::emit_capabilities(&app);
+    st
+}
+
+#[tauri::command]
+pub async fn ask_decibeat_help(
+    state: State<'_, AppState>,
+    question: String,
+) -> Result<crate::help_guide::HelpChatReply, String> {
+    let cleaned = crate::help_guide::sanitize_question(&question)?;
+    let cfg = state.get_settings();
+    if !cfg.groq_enabled {
+        return Err(
+            "Groq is turned off. Turn on Use Groq in Settings → Voice services.".to_string(),
+        );
+    }
+    let (keys, source) = vault::load_groq_keys_with_source()?;
+    if source != "vault" || keys.is_empty() {
+        return Err("No Groq key is configured. Add one in Settings → Voice services.".to_string());
+    }
+    let matched = crate::help_guide::select_topics(&cleaned);
+    let cited_topics = matched.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+    let (system_prompt, user_text) = crate::help_guide::build_help_prompts(&cleaned, &matched);
+    let client = state.http_client.clone();
+    let (answer, model_used) = providers::groq_chat_completion(
+        &client,
+        &keys,
+        &cfg.groq_model,
+        &cfg.groq_fallback_model,
+        &system_prompt,
+        &user_text,
+        0.2,
+    )
+    .await?;
+    Ok(crate::help_guide::HelpChatReply {
+        answer,
+        model_used,
+        guide_version: crate::help_guide::version().to_string(),
+        cited_topics,
+    })
+}
+
+#[tauri::command]
+pub async fn open_decibeat_link(kind: String) -> Result<(), String> {
+    let (url, check_head) = match kind.as_str() {
+        "report" => ("https://github.com/devanshd07o/Decibeat/issues/new", false),
+        "website" => ("https://devanshd07o.github.io/Decibeat/", true),
+        "privacy" => ("https://devanshd07o.github.io/Decibeat/privacy.html", false),
+        "terms" => ("https://devanshd07o.github.io/Decibeat/terms.html", false),
+        "gemini_key" => ("https://aistudio.google.com/app/apikey", false),
+        "groq_key" => ("https://console.groq.com/keys", false),
+        _ => return Err("Unsupported link.".to_string()),
+    };
+    if check_head {
+        let response = reqwest::Client::new()
+            .head(url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|_| "Website unavailable.")?;
+        if !response.status().is_success() {
+            return Err("Website unavailable.".into());
+        }
+    }
+    crate::computer_use::apps::launch_custom_target(url).map(|_| ())
+}
+
+#[tauri::command]
+pub fn show_main_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            if !window.is_visible().unwrap_or(false) {
+                window
+                    .show()
+                    .map_err(|err| format!("Failed to show main window: {err}"))?;
+                let _ = window.set_focus();
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(())
+    }
 }
 
 #[tauri::command]

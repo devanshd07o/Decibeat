@@ -91,26 +91,34 @@ export function ModelPicker({
   }
 
   return (
-    <section className="settings-band">
-      <div className="settings-side">
-        <h2 className="settings-heading">Writing model</h2>
-        <p className="settings-desc">Choose who cleans up your words after you speak.</p>
+    <section className="settings-section">
+      <div className="provider-head-row">
+        <div className="toggle-copy">
+          <h2 className="settings-heading">Custom writing model</h2>
+          <p className="meta-line">
+            {active ? `${NAMES[active.provider]} · ${modelLabel(active.model)}` : "Automatic (uses Gemini or Groq above)."}
+          </p>
+        </div>
+        {active && (
+          <button
+            className="btn"
+            type="button"
+            disabled={locked}
+            onClick={() => {
+              setAudio(false);
+              onPersistSettings({ writer: null }, "Automatic cleanup restored.");
+            }}
+          >
+            Use automatic
+          </button>
+        )}
       </div>
       <div className="form-stack">
-        <div className="provider-status">
-          <strong>{active ? `${NAMES[active.provider]} · ${modelLabel(active.model)}` : "Automatic"}</strong>
-          {active && (
-            <button className="btn" type="button" disabled={locked}
-              onClick={() => { setAudio(false); onPersistSettings({ writer: null }, "Automatic cleanup restored."); }}>
-              Use automatic
-            </button>
-          )}
-        </div>
         <div className="two-col">
           <label className="field">
             <span className="field-label">Service</span>
             <select disabled={locked} value={provider} onChange={(e) => choose(e.target.value as Provider)}>
-              {Object.entries(NAMES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              {Object.entries(NAMES).map(([id, label]) => <option key={id} value={id}>{label}{vault[id as Provider]?.configured ? (vault[id as Provider].source === "vault" ? " · Saved" : " · Environment") : ""}</option>)}
             </select>
           </label>
           <label className="field">
@@ -150,7 +158,7 @@ export function ModelPicker({
             <p className="meta-line">
               {live[provider] && `${models.length} models found. `}
               {speechReady || audio
-                ? "The selected service receives your transcript, Lexicon and tone instructions. Usage fees may apply."
+                ? "The selected service receives your transcript, dictionary and writing style. Usage fees may apply."
                 : "Choose a speech service before using this writing model."}
             </p>
             <div className="actions-inline">

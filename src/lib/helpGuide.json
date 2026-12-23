@@ -1,0 +1,202 @@
+{
+  "version": "0.5.8-1",
+  "starters": [
+    "Why isn’t my mic recording?",
+    "Why didn’t my text paste?",
+    "Why can’t I sign in to Control?"
+  ],
+  "topics": [
+    {
+      "id": "mic",
+      "title": "Microphone not recording",
+      "summary": "Check Windows microphone access, default input device, shortcut conflicts, and your speech provider.",
+      "keywords": [
+        "mic",
+        "microphone",
+        "record",
+        "recording",
+        "audio",
+        "sound",
+        "voice",
+        "listen",
+        "listening",
+        "hear",
+        "silent",
+        "device",
+        "pet"
+      ],
+      "steps": [
+        "Open Windows Settings → Privacy & security → Microphone and allow desktop apps to use your microphone.",
+        "Decibeat records from the Windows default input device (there is no in-app mic picker). Confirm the right mic is selected in Windows Settings → System → Sound → Input.",
+        "Press your recording shortcut (default Ctrl+Shift+Space) or click the floating pet once to start and again to stop. If the shortcut does not fire, check for conflicts in Shortcuts.",
+        "Check Settings → Voice services and click Test connection next to Gemini (or Groq if enabled). An invalid key or missing internet stops transcription after recording.",
+        "If an earlier request failed, audio may stay in memory for Retry on Desk until you discard it or quit Decibeat."
+      ],
+      "actions": [
+        { "label": "Open Voice services", "view": "engine" },
+        { "label": "Open Shortcuts", "view": "shortcuts" }
+      ]
+    },
+    {
+      "id": "paste",
+      "title": "Text didn’t paste",
+      "summary": "Verify Paste automatically, cursor focus, target app permissions, and active mode.",
+      "keywords": [
+        "paste",
+        "pasting",
+        "type",
+        "typing",
+        "insert",
+        "cursor",
+        "clipboard",
+        "text",
+        "output",
+        "missing",
+        "admin",
+        "elevated",
+        "empty"
+      ],
+      "steps": [
+        "Open Settings → General and confirm Paste automatically is turned on.",
+        "Keep the cursor inside an editable text field before stopping recording. Quick Notes saves notes locally and intentionally does not paste at the cursor.",
+        "Windows blocks paste from a standard app into elevated (Run as administrator) windows. Click a normal window or copy the saved text from History.",
+        "In History, expand the latest entry and click Copy if auto-paste was skipped or interrupted.",
+        "If AI cleanup or saved phrases changed your wording, use Type exact words (default Ctrl+Alt+R) for raw output."
+      ],
+      "actions": [
+        { "label": "Open Voice services", "view": "engine" },
+        { "label": "Open History", "view": "archive" },
+        { "label": "Open Shortcuts", "view": "shortcuts" }
+      ]
+    },
+    {
+      "id": "control-signin",
+      "title": "Control sign-in & browser return",
+      "summary": "Only Computer Control requires Google sign-in per app session. Dictate, AI Action, and Quick Notes work without sign-in.",
+      "keywords": [
+        "control",
+        "sign",
+        "signin",
+        "sign-in",
+        "login",
+        "google",
+        "oauth",
+        "browser",
+        "return",
+        "callback",
+        "unlock",
+        "locked",
+        "secret",
+        "client_secret",
+        "credential",
+        "computer"
+      ],
+      "steps": [
+        "Dictate, AI Action, and Quick Notes never require Google sign-in — only Control asks for it once per session.",
+        "After clicking Continue with Google, finish approval in your browser. If the browser does not return automatically, click Open Decibeat on the confirmation page or switch back to the Decibeat window manually.",
+        "If you cancel in the browser, wait too long, or lose internet, Control stays locked safely. Click Continue with Google to start a fresh attempt.",
+        "If Decibeat reports that Google requires a desktop client credential during sign-in, Google rejected the OAuth token exchange on this build. Check your OAuth client configuration or follow updates on GitHub issues."
+      ],
+      "actions": [
+        { "label": "Open Control", "view": "control" },
+        { "label": "Open Voice services", "view": "engine" }
+      ]
+    },
+    {
+      "id": "shortcuts",
+      "title": "Shortcuts & voice modes",
+      "summary": "Default global shortcuts work even when Decibeat is hidden in the system tray.",
+      "keywords": [
+        "shortcut",
+        "shortcuts",
+        "hotkey",
+        "hotkeys",
+        "key",
+        "keys",
+        "binding",
+        "conflict",
+        "hinglish",
+        "hindi",
+        "english",
+        "language",
+        "mode",
+        "ctrl"
+      ],
+      "steps": [
+        "Default recording shortcut: Ctrl+Shift+Space. Exact words (skip cleanup & saved phrases): Ctrl+Alt+R.",
+        "Language switching: Ctrl+Alt+L toggles English and Roman Hinglish; Ctrl+Alt+G cycles all four languages.",
+        "Direct mode shortcuts: Ctrl+Shift+1 (Dictate), Ctrl+Shift+2 (AI Action), Ctrl+Shift+3 (Control), Ctrl+Shift+4 (Quick Notes).",
+        "Change any shortcut or resolve collisions in Shortcuts. Hiding Decibeat to the tray keeps shortcuts active; Quit Decibeat stops them."
+      ],
+      "actions": [
+        { "label": "Open Shortcuts", "view": "shortcuts" }
+      ]
+    },
+    {
+      "id": "providers",
+      "title": "Voice services, API keys & Groq",
+      "summary": "Keys are stored in Windows Credential Manager and never shown back to the interface.",
+      "keywords": [
+        "groq",
+        "gemini",
+        "api",
+        "key",
+        "keys",
+        "vault",
+        "credential",
+        "provider",
+        "whisper",
+        "rate",
+        "limit",
+        "429",
+        "401",
+        "403",
+        "chatbot",
+        "ask",
+        "model",
+        "settings"
+      ],
+      "steps": [
+        "Open Settings → Voice services to manage Gemini (default speech & cleanup) and optional Groq (faster cleanup and Whisper speech recognition).",
+        "API keys are saved in Windows Credential Manager (or read from GEMINI_API_KEY / GROQ_API_KEY environment variables) and are never displayed in full.",
+        "Ask Decibeat appears on Help and reports only when Use Groq is on and a Groq key is configured. Removing the key or toggling Use Groq off hides the chatbot immediately.",
+        "If Groq rejects a key, hits a rate limit, or cannot be reached, test your key in Settings → Voice services and use the offline Quick fixes here meanwhile."
+      ],
+      "actions": [
+        { "label": "Open Voice services", "view": "engine" }
+      ]
+    },
+    {
+      "id": "notes-history",
+      "title": "History, Quick Notes & tray",
+      "summary": "Local storage rules, Save as file export behavior, and how closing works.",
+      "keywords": [
+        "history",
+        "export",
+        "save",
+        "file",
+        "markdown",
+        "notes",
+        "quick",
+        "pin",
+        "expire",
+        "30",
+        "days",
+        "tray",
+        "quit",
+        "close",
+        "delete",
+        "appdata"
+      ],
+      "steps": [
+        "History → Save as file exports only active (non-hidden) entries as decibeat-archive.md with timestamp, language label, target app, and refined text.",
+        "Unpinned Quick Notes expire after 30 days. Pin a note to keep it until you delete it.",
+        "Settings → App separates Hide to tray (window closes, voice shortcuts & floating mic stay active) from Quit Decibeat (stops everything)."
+      ],
+      "actions": [
+        { "label": "Open History", "view": "archive" },
+        { "label": "Open Quick Notes", "view": "scratchpad" }
+      ]
+    }
+  ]
+}

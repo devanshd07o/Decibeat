@@ -15,7 +15,7 @@ export function ViewStage({
   useLayoutEffect(() => {
     const node = stage.current;
     node?.closest(".shell-scroll")?.scrollTo(0, 0);
-    if (!node || (entrance !== "nib_flow" && entrance !== "edge_morph")) return;
+    if (!node || entrance === "off" || (entrance !== "nib_flow" && entrance !== "edge_morph")) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
     // Measure the stationary workspace once, before the first animated frame.

@@ -1,16 +1,18 @@
+import { isActionEntry } from "../lib/modes";
 import { useMemo, useRef, useState } from "react";
 import { AcousticStage } from "../components/AcousticStage";
 import { CodeIcon, MailIcon, MessageIcon, SearchIcon } from "../components/Icons";
 import { Slogan } from "../components/Slogan";
 import { PetClub } from "../components/PetClub";
+import { Switch } from "../components/Switch";
 import { TimelineRow } from "../components/TimelineRow";
 import type {
   AppSettings,
   AppStyleProfile,
-  Capabilities,
   DictationPhase,
   DictationStatus,
   HistoryEntry,
+  PersonalProfile,
   ViewId,
   WorkspaceSnapshot,
 } from "../types";
@@ -40,7 +42,6 @@ function toneShortName(name: string): string {
 export function StudioView({
   phase,
   anyReady,
-  capabilities,
   recordSeconds,
   status,
   settings,
@@ -55,13 +56,13 @@ export function StudioView({
   onOpenView,
   onSearchJump,
   onToggleStyle,
+  onSaveProfile,
   onCopy,
   onToggleRaw,
   onToggleDismiss,
 }: {
   phase: DictationPhase;
   anyReady: boolean;
-  capabilities: Capabilities;
   recordSeconds: number;
   status: DictationStatus | null;
   settings: AppSettings | null;
@@ -76,6 +77,7 @@ export function StudioView({
   onOpenView: (view: ViewId) => void;
   onSearchJump: (query: string) => void;
   onToggleStyle: (st: AppStyleProfile) => void;
+  onSaveProfile: (profile: PersonalProfile) => void;
   onCopy: (entry: HistoryEntry) => void;
   onToggleRaw: (id: number) => void;
   onToggleDismiss: (entry: HistoryEntry) => void;
@@ -115,13 +117,13 @@ export function StudioView({
     const maxWords = Math.max(...buckets.map((b) => b.words), 1);
     const totalWeekWords = buckets.reduce((acc, b) => acc + b.words, 0);
     return { buckets, maxWords, totalWeekWords };
-  }, [workspace.history]);
+  }, [workspace.dailyWords, workspace.history]);
 
   const notesRef = useRef<HTMLDivElement>(null);
   const [showTop, setShowTop] = useState(false);
 
   const recentNotes = useMemo(
-    () => workspace.history.filter((h) => !h.dismissed),
+    () => workspace.history.filter((h) => !h.dismissed && !isActionEntry(h)),
     [workspace.history],
   );
 
@@ -135,26 +137,145 @@ export function StudioView({
 
   return (
     <div className="studio-grid">
-      <section className="feed-pane" aria-label="Recent dictations">
-        <div className="greet-block">
-          <Slogan />
-          {anyReady ? (
-            <div className="desk-stats">
-              <span><b>{weeklyBars.buckets[6].words.toLocaleString()}</b> words today</span>
-              <span><b>{workspace.stats.totalSessions ?? 0}</b> dictations</span>
-              <span data-tip="Estimated typing time saved"><b>{workspace.stats.estimatedMinutesSaved ?? 0}</b> min saved</span>
-            </div>
-          ) : <p className="greet-sub">Set up voice typing to get started.</p>}
-        </div>
+      <section className="command-deck" aria-label="Voice typing">
+        <AcousticStage
+          phase={phase}
+          audioLevel={status?.audioLevel ?? 0}
+          recordSeconds={recordSeconds}
+          hotkey={settings?.hotkey ?? "Ctrl+Alt+Space"}
+          languageMode={settings?.languageMode ?? "hinglish_roman"}
+          busy={!settings || settings.activeMode !== "dictate" || busy === "settings"}
+          activeStyleName={status?.activeStyleName ?? null}
+          onToggleDictation={onToggleDictation}
+          onCancelDictation={onCancelDictation}
+          onSelectLanguage={(mode) => onPersistSettings({ languageMode: mode })}
+        />
 
-        <button
-          type="button"
-          className="search-trigger"
-          onClick={openHistory}
-        >
-          <SearchIcon />
-          <span>Search dictations or apps…</span>
-        </button>
+        {primaryStyles.length > 0 && (
+          <div className="tone-row" role="group" aria-label="Writing styles">
+            {primaryStyles.map((st) => {
+              const Icon = toneIcon(st.name);
+              return (
+                <button
+                  key={st.id}
+                  type="button"
+                  className={st.enabled ? "tone-tile tone-tile--on" : "tone-tile"}
+                  aria-pressed={st.enabled}
+                  onClick={() => onToggleStyle(st)}
+                >
+                  <Icon />
+                  <span>{toneShortName(st.name)}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="desk-secondary" aria-label="Activity and companion">
+          {anyReady ? (
+            <div className="rhythm-strip">
+              <div className="rhythm-head">
+                <div className="rhythm-total">
+                  <span className="rhythm-val tabular">{weeklyBars.totalWeekWords.toLocaleString()}</span>
+                  <span className="rhythm-label">words · 7d</span>
+                </div>
+                <div className="desk-stats tabular">
+                  <span><b>{weeklyBars.buckets[6].words.toLocaleString()}</b> today</span>
+                  <span><b>{workspace.stats.totalSessions ?? 0}</b> dictations</span>
+                  <span><b>{workspace.stats.streakDays ?? 0}d</b> streak</span>
+                  <span data-tip="Estimated typing time saved"><b>{workspace.stats.estimatedMinutesSaved ?? 0}m</b> saved</span>
+                </div>
+              </div>
+              <div className="bars-7" aria-hidden="true">
+                {weeklyBars.buckets.map((b, idx) => {
+                  const pct = b.words > 0 ? Math.max(16, Math.round((b.words / weeklyBars.maxWords) * 100)) : 12;
+                  return (
+                    <div
+                      key={b.dayStart}
+                      className="bar-slot"
+                      data-tip={`${new Date(b.dayStart).toLocaleDateString(undefined, { weekday: "long" })} · ${b.words} words`}
+                    >
+                      <div
+                        className={
+                          b.isToday && b.words > 0
+                            ? "bar-fill bar-fill--today"
+                            : b.words > 0
+                              ? "bar-fill bar-fill--active"
+                              : "bar-fill"
+                        }
+                        style={{ height: `${pct}%`, animationDelay: `${idx * 45}ms` }}
+                      />
+                      <span className={b.isToday ? "bar-day bar-day--today" : "bar-day"}>
+                        {b.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <p className="greet-sub">Set up voice typing in Settings to get started.</p>
+          )}
+
+          {workspace.pets && (
+            <PetClub
+              progress={workspace.pets}
+              history={workspace.history}
+              onChange={onPets}
+              enabled={!!settings?.overlayEnabled && settings.handleStyle === "bump" && !!settings.petSize}
+              onEnable={() => onPersistSettings({ overlayEnabled: true, handleStyle: "bump", petSize: settings?.petSize || 76 })}
+            />
+          )}
+
+          <div className="autofill-strip">
+            <div className="autofill-copy">
+              <span className="autofill-label">Auto-fill profile in AI Action</span>
+              <span className="meta-line">
+                {workspace.profile?.shareWithAi ? "On · Uses matching fields only" : "Off · Uses placeholders"}
+                {" · "}
+                <button type="button" className="btn-link autofill-link" onClick={() => onOpenView("action")}>Edit</button>
+                {" · "}
+                <button type="button" className="btn-link autofill-link" onClick={() => onOpenView("privacy")}>Privacy</button>
+              </span>
+            </div>
+            <Switch
+              checked={!!workspace.profile?.shareWithAi}
+              disabled={busy === "profile"}
+              label="Auto-fill my details in AI Action"
+              onToggle={() => {
+                const base = workspace.profile ?? {
+                  shareWithAi: false,
+                  fullName: "",
+                  role: "",
+                  company: "",
+                  email: "",
+                  phone: "",
+                  website: "",
+                  linkedin: "",
+                  github: "",
+                  extraNote: "",
+                };
+                onSaveProfile({ ...base, shareWithAi: !base.shareWithAi });
+              }}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section className="feed-pane" aria-label="Recent dictations">
+        <div className="desk-feed-top">
+          <div className="desk-tagline">
+            <Slogan />
+          </div>
+          <button
+            type="button"
+            className="search-trigger"
+            onClick={openHistory}
+          >
+            <SearchIcon />
+            <span>Search dictations or apps…</span>
+          </button>
+        </div>
 
         <div className="recent-head">
           <h2>Recent dictations</h2>
@@ -164,19 +285,20 @@ export function StudioView({
                 ↑ Top
               </button>
             )}
-            <button className="btn-link" onClick={openHistory}>View all →</button>
+            <button type="button" className="btn-link" onClick={openHistory}>View all →</button>
           </div>
         </div>
+
         <div
           ref={notesRef}
-          className="notes-stack"
+          className="notes-stack timeline-ledger"
           onScroll={(e) => setShowTop(e.currentTarget.scrollTop > 120)}
         >
           {recentNotes.length === 0 ? (
-            <div className="glass-card empty-card">
+            <div className="empty-inline">
               <p className="empty-title">No dictations yet</p>
               <p className="empty-copy">
-                Click where you want to type and press <strong>{settings?.hotkey ?? "Ctrl+Shift+Space"}</strong>{" "}
+                Click where you want to type and press <strong>{settings?.hotkey ?? "Ctrl+Alt+Space"}</strong>{" "}
                 to start.
               </p>
             </div>
@@ -196,83 +318,6 @@ export function StudioView({
           )}
         </div>
       </section>
-
-      <aside className="command-deck" aria-label="Voice typing">
-        <AcousticStage
-          phase={phase}
-          mode={settings?.activeMode ?? "dictate"}
-          actionModeReady={capabilities.actionModeReady}
-          computerUseReady={capabilities.computerUseReady}
-          audioLevel={status?.audioLevel ?? 0}
-          recordSeconds={recordSeconds}
-          hotkey={settings?.hotkey ?? "Ctrl+Shift+Space"}
-          languageMode={settings?.languageMode ?? "hinglish_roman"}
-          busy={!settings || busy === "settings"}
-          activeStyleName={status?.activeStyleName ?? null}
-          onToggleDictation={onToggleDictation}
-          onCancelDictation={onCancelDictation}
-          onSelectLanguage={(mode) => onPersistSettings({ languageMode: mode })}
-          onSelectMode={(mode) => onPersistSettings({ activeMode: mode })}
-        />
-
-        <div className="rhythm-card">
-          <div className="rhythm-head">
-            <div>
-              <span className="rhythm-val">
-                {weeklyBars.totalWeekWords.toLocaleString()}
-              </span>
-              <span className="rhythm-label">words</span>
-            </div>
-            <span className="rhythm-meta">Last 7 days</span>
-          </div>
-
-          <div className="bars-7" aria-hidden="true">
-            {weeklyBars.buckets.map((b, idx) => {
-              const pct = b.words > 0 ? Math.max(16, Math.round((b.words / weeklyBars.maxWords) * 100)) : 12;
-              return (
-                <div key={b.dayStart} className="bar-slot" data-tip={`${new Date(b.dayStart).toLocaleDateString(undefined, { weekday: "long" })} · ${b.words} words`}>
-                  <div
-                    className={
-                      b.isToday && b.words > 0
-                        ? "bar-fill bar-fill--today"
-                        : b.words > 0
-                          ? "bar-fill bar-fill--active"
-                          : "bar-fill"
-                    }
-                    style={{ height: `${pct}%`, animationDelay: `${idx * 45}ms` }}
-                  />
-                  <span className={b.isToday ? "bar-day bar-day--today" : "bar-day"}>
-                    {b.label}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {primaryStyles.length > 0 && (
-          <div className="tone-row" role="group" aria-label="Writing tones">
-            {primaryStyles.map((st) => {
-              const Icon = toneIcon(st.name);
-              return (
-                <button
-                  key={st.id}
-                  type="button"
-                  className={st.enabled ? "tone-tile tone-tile--on" : "tone-tile"}
-                  aria-pressed={st.enabled}
-                  onClick={() => onToggleStyle(st)}
-                >
-                  <Icon />
-                  <span>{toneShortName(st.name)}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-        {workspace.pets && <PetClub progress={workspace.pets} history={workspace.history} onChange={onPets}
-          enabled={!!settings?.overlayEnabled && settings.handleStyle === "bump" && !!settings.petSize}
-          onEnable={() => onPersistSettings({ overlayEnabled: true, handleStyle: "bump", petSize: settings?.petSize || 76 })} />}
-      </aside>
     </div>
   );
 }

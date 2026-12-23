@@ -11,6 +11,45 @@ mod platform {
     use winreg::RegKey;
 
     use super::BACKGROUND_ARG;
+    use windows::ApplicationModel::{StartupTask, StartupTaskState};
+
+    pub fn is_packaged() -> bool {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentPackageFullName(length: *mut u32, name: *mut u16) -> i32;
+        }
+        let mut length = 0;
+        // A null buffer with zero length queries the required size without reading the name.
+        matches!(
+            unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) },
+            122
+        )
+    }
+
+    // The Store package owns its startup task. Never write a versioned WindowsApps path to Run.
+    fn packaged_task() -> Result<Option<StartupTask>, String> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentPackageFullName(length: *mut u32, name: *mut u16) -> i32;
+        }
+        let mut length = 0;
+        // A null buffer with zero length queries the required size without reading the name.
+        match unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) } {
+            15700 => Ok(None), // APPMODEL_ERROR_NO_PACKAGE
+            122 => StartupTask::GetAsync(windows::core::h!("DecibeatStartup"))
+                .and_then(|op| op.join())
+                .map(Some)
+                .map_err(|err| format!("Cannot access the Windows startup task: {err}")),
+            code => Err(format!("Cannot determine package identity ({code})")),
+        }
+    }
+
+    fn enabled_state(state: StartupTaskState) -> bool {
+        matches!(
+            state,
+            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
+        )
+    }
 
     const RUN_KEY_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     const APP_VALUE_NAME: &str = "Decibeat";
@@ -25,6 +64,12 @@ mod platform {
     }
 
     pub fn is_enabled() -> Result<bool, String> {
+        if let Some(task) = packaged_task()? {
+            return task
+                .State()
+                .map(enabled_state)
+                .map_err(|err| err.to_string());
+        }
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let run_key = match hkcu.open_subkey_with_flags(RUN_KEY_PATH, KEY_READ) {
             Ok(key) => key,
@@ -39,6 +84,19 @@ mod platform {
     }
 
     pub fn set_enabled(enabled: bool) -> Result<(), String> {
+        if let Some(task) = packaged_task()? {
+            let state = if enabled {
+                task.RequestEnableAsync().and_then(|op| op.join())
+            } else {
+                task.Disable().and_then(|_| task.State())
+            }
+            .map_err(|err| err.to_string())?;
+            return if enabled_state(state) == enabled {
+                Ok(())
+            } else {
+                Err("Windows blocked this change. Check Settings > Apps > Startup or your device policy.".into())
+            };
+        }
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (run_key, _) = hkcu
             .create_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE)
@@ -68,6 +126,16 @@ mod platform {
     pub fn set_enabled(_enabled: bool) -> Result<(), String> {
         Err("Auto-start is currently implemented only on Windows".to_string())
     }
+}
+
+#[cfg(windows)]
+pub fn is_packaged() -> bool {
+    platform::is_packaged()
+}
+
+#[cfg(not(windows))]
+pub fn is_packaged() -> bool {
+    false
 }
 
 pub fn is_enabled() -> Result<bool, String> {

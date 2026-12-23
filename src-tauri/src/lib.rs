@@ -2,10 +2,12 @@
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder};
 
 pub mod audio;
+pub mod auth;
 pub mod autostart;
 mod companion;
 pub mod computer_use;
 pub mod controller;
+mod help_guide;
 mod ipc;
 pub mod models;
 pub mod overlay;
@@ -22,11 +24,14 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 
 #[cfg(desktop)]
 pub fn open_or_create_main_window(app: &AppHandle) -> Result<(), String> {
-    show_dashboard(app, "studio")
+    show_dashboard(app, "studio")?;
+    let _ = app.emit("decibeat://navigate", "studio");
+    Ok(())
 }
 
 #[cfg(desktop)]
 fn show_dashboard(app: &AppHandle, section: &str) -> Result<(), String> {
+    controller::reset_desk_mode(app, section);
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         window
             .unminimize()
@@ -52,14 +57,23 @@ fn show_dashboard(app: &AppHandle, section: &str) -> Result<(), String> {
     let mut builder = WebviewWindowBuilder::from_config(app, &window_config)
         .map_err(|err| format!("Failed to prepare main window builder: {err}"))?;
     let section_json = serde_json::to_string(section).unwrap_or_else(|_| "\"studio\"".to_string());
-    builder = builder.initialization_script(format!("window.__decibeatView = {section_json}"));
+    builder = builder
+        .visible(false)
+        .initialization_script(format!("window.__decibeatView = {section_json}"));
     let window = builder
         .build()
         .map_err(|err| format!("Failed to create main window: {err}"))?;
 
-    window
-        .set_focus()
-        .map_err(|err| format!("Failed to focus recreated main window: {err}"))?;
+    // Reveal the window once the first frame paints (frontend calls `show_main_window`),
+    // with a short safety fallback so startup can never stall invisible.
+    let fallback_win = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1400));
+        if !fallback_win.is_visible().unwrap_or(true) {
+            let _ = fallback_win.show();
+            let _ = fallback_win.set_focus();
+        }
+    });
 
     Ok(())
 }
@@ -69,7 +83,8 @@ pub fn run() {
     let _instance_guard = match win32_ops::acquire_single_instance() {
         Some(guard) => guard,
         None => {
-            win32_ops::signal_existing_instance_to_open();
+            let open_control = std::env::args().any(|arg| win32_ops::is_auth_callback_arg(&arg));
+            win32_ops::signal_existing_instance_with_view(open_control);
             return;
         }
     };
@@ -80,6 +95,9 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let handle = app.handle().clone();
+                if let Err(err) = win32_ops::register_protocol_handler() {
+                    eprintln!("[decibeat] {err}");
+                }
                 tray::setup_tray(&handle)?;
 
                 let state = handle.state::<controller::AppState>();
@@ -90,6 +108,7 @@ pub fn run() {
                     cfg.active_mode,
                     caps.action_mode_ready,
                     caps.computer_use_ready,
+                    caps.note_ai_ready,
                     cfg.language_mode,
                 );
 
@@ -141,15 +160,7 @@ pub fn run() {
 
                 // Native global hotkey listener thread (refined, raw, language, mode switch).
                 let hotkey_app = handle.clone();
-                let bindings = win32_ops::HotkeyBindings {
-                    refined: cfg.hotkey.clone(),
-                    raw: cfg.raw_hotkey.clone(),
-                    toggle_lang: cfg.toggle_lang_hotkey.clone(),
-                    cycle_lang: cfg.cycle_lang_hotkey.clone(),
-                    mode_dictate: cfg.mode_dictate_hotkey.clone(),
-                    mode_action: cfg.mode_action_hotkey.clone(),
-                    mode_control: cfg.mode_control_hotkey.clone(),
-                };
+                let bindings = win32_ops::HotkeyBindings::from(&cfg);
                 if let Err(err) =
                     win32_ops::spawn_hotkey_listener(bindings, move |action| match action {
                         win32_ops::HotkeyAction::DictateRefined => {
@@ -176,6 +187,9 @@ pub fn run() {
                                 settings::VoiceMode::ComputerUse,
                             );
                         }
+                        win32_ops::HotkeyAction::ModeResearch => {
+                            controller::set_voice_mode(&hotkey_app, settings::VoiceMode::Research);
+                        }
                     })
                 {
                     eprintln!("[decibeat] {err}");
@@ -194,9 +208,11 @@ pub fn run() {
             ipc::get_bootstrap,
             models::refresh_models,
             models::test_writer,
+            ipc::get_hotkey_conflicts,
             ipc::save_settings,
             ipc::save_api_keys,
             ipc::test_api_connection,
+            ipc::get_key_status,
             ipc::clear_api_keys,
             ipc::save_profile,
             ipc::confirm_control_plan,
@@ -213,7 +229,20 @@ pub fn run() {
             ipc::delete_snippet,
             ipc::upsert_style,
             ipc::delete_style,
+            ipc::upsert_note,
+            ipc::toggle_note_pin,
+            ipc::delete_note,
+            ipc::search_installed_apps,
+            ipc::add_custom_app,
+            ipc::delete_custom_app,
+            ipc::launch_custom_app,
+            ipc::auth_status,
+            ipc::auth_sign_in,
+            ipc::auth_sign_out,
+            ipc::open_decibeat_link,
+            ipc::ask_decibeat_help,
             ipc::set_autostart_enabled,
+            ipc::show_main_window,
             ipc::close_to_tray,
             ipc::quit_app,
         ])

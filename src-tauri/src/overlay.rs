@@ -32,15 +32,20 @@ pub fn set_pet_size(size: u8) {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::clipboard_owner;
+
+#[cfg(windows)]
 mod platform {
     mod dock;
     mod palette;
     mod render;
+    mod reply;
     mod switcher;
     mod win32;
+    pub(crate) use win32::clipboard_owner;
     pub use win32::{
-        refresh, set_config, set_mode, set_switcher_state, set_visible, show_toast, spawn_overlay,
-        taskbar_edge,
+        refresh, set_config, set_mode, set_switcher_state, set_visible, show_ai_reply, show_reply,
+        show_toast, spawn_overlay, taskbar_edge,
     };
 }
 
@@ -70,10 +75,13 @@ mod platform {
     pub fn set_config(_style: HandleStyle, _edge: HandleEdge, _auto_hide_fs: bool) {}
     pub fn refresh() {}
     pub fn show_toast(_label: &str) {}
+    pub fn show_reply(_title: &str, _body: &str) {}
+    pub fn show_ai_reply(_title: &str, _body: &str) {}
     pub fn set_switcher_state(
         _mode: VoiceMode,
         _action_ready: bool,
         _control_ready: bool,
+        _research_ready: bool,
         _lang: LanguageMode,
     ) {
     }
@@ -125,13 +133,22 @@ pub fn show_toast(label: &str) {
     platform::show_toast(label);
 }
 
+pub fn show_reply(title: &str, body: &str) {
+    platform::show_reply(title, body);
+}
+
+pub fn show_ai_reply(title: &str, body: &str) {
+    platform::show_ai_reply(title, body);
+}
+
 pub fn set_switcher_state(
     mode: VoiceMode,
     action_ready: bool,
     control_ready: bool,
+    research_ready: bool,
     lang: LanguageMode,
 ) {
-    platform::set_switcher_state(mode, action_ready, control_ready, lang);
+    platform::set_switcher_state(mode, action_ready, control_ready, research_ready, lang);
 }
 
 pub fn taskbar_edge() -> Option<HandleEdge> {

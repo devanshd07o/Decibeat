@@ -185,7 +185,7 @@ const CATALOG: &[CapabilityCard] = &[
             "दबाओ",
             "टैब",
         ],
-        schema: r#"send_shortcut: {"action":"send_shortcut","keys":["CTRL","C"]} (allowed keys: CTRL,SHIFT,ALT,WIN,TAB,ENTER,ESC,SPACE,BACKSPACE,DELETE,HOME,END,PAGEUP,PAGEDOWN,UP,DOWN,LEFT,RIGHT,F1-F12,A-Z,0-9,PLUS,MINUS,COMMA,PERIOD,SLASH; max 4 keys; common recipes: copy=CTRL+C, paste=CTRL+V, select_all=CTRL+A, save=CTRL+S, undo=CTRL+Z, new_tab=CTRL+T, close_tab=CTRL+W, reopen_tab=CTRL+SHIFT+T, taskmgr=CTRL+SHIFT+ESC, run=WIN+R)"#,
+        schema: r#"send_shortcut: {"action":"send_shortcut","keys":["CTRL","C"],"count":1} (count 1..10 optional; allowed keys: CTRL,SHIFT,ALT,WIN,TAB,ENTER,ESC,SPACE,BACKSPACE,DELETE,HOME,END,PAGEUP,PAGEDOWN,UP,DOWN,LEFT,RIGHT,F1-F12,A-Z,0-9,PLUS,MINUS,COMMA,PERIOD,SLASH; max 4 keys; recipes: copy=CTRL+C, paste=CTRL+V, select_all=CTRL+A, save=CTRL+S, undo=CTRL+Z, new_tab=CTRL+T, close_tab=CTRL+W, reopen_tab=CTRL+SHIFT+T, taskmgr=CTRL+SHIFT+ESC, run=WIN+R)"#,
         always_compact: false,
     },
     CapabilityCard {
@@ -264,7 +264,7 @@ const CATALOG: &[CapabilityCard] = &[
             "वॉल्यूम",
             "गाना",
         ],
-        schema: r#"media_key: {"action":"media_key","operation":"volume_up|volume_down|mute|play_pause|next_track|prev_track|stop_media"}"#,
+        schema: r#"media_key: {"action":"media_key","operation":"volume_up|volume_down|mute|play_pause|next_track|prev_track|stop_media","count":1} (count 1..10 optional)"#,
         always_compact: false,
     },
     CapabilityCard {
@@ -376,17 +376,204 @@ const CATALOG: &[CapabilityCard] = &[
         schema: r#"wait_ms: {"action":"wait_ms","ms":500} (field is "ms" 50..3000, NEVER "duration"; use after open_app before typing/snapping)"#,
         always_compact: true,
     },
+    CapabilityCard {
+        keywords: &[
+            "file",
+            "files",
+            "folder",
+            "folders",
+            "directory",
+            "explorer",
+            "desktop",
+            "document",
+            "documents",
+            "download",
+            "downloads",
+            "picture",
+            "pictures",
+            "music",
+            "video",
+            "videos",
+            "onedrive",
+            "drive",
+            "pdf",
+            "txt",
+            "md",
+            "docx",
+            "xlsx",
+            "pptx",
+            "image",
+            "photo",
+            "latest",
+            "newest",
+            "recent",
+            "list",
+            "show",
+            "find",
+            "search",
+            "open",
+            "read",
+            "content",
+            "reveal",
+            "select",
+            "dhoondo",
+            "khojo",
+            "dikhao",
+            "padho",
+            "फाइल",
+            "फ़ाइल",
+            "फोल्डर",
+            "फ़ोल्डर",
+            "डाउनलोड",
+            "डेस्कटॉप",
+            "डॉक्यूमेंट",
+            "खोलो",
+            "पढ़ो",
+            "ढूंढो",
+            "दिखाओ",
+        ],
+        schema: r#"file_browse (non-destructive, ZERO delete; aliases: desktop|documents|downloads|pictures|music|videos|onedrive|home or full path like D:/work):
+  - {"action":"list_files","path":"downloads","sort":"modified_desc|name|size_desc","extension":"pdf","limit":15}
+  - {"action":"search_files","root":"documents","query":"report","extension":"pdf","limit":15}
+  - {"action":"read_file","path":"desktop/notes.txt"}
+  - {"action":"open_path","path":"downloads/file.pdf"} (opens folder/doc/media safely; blocks .exe/.bat/.ps1)
+  - {"action":"reveal_path","path":"downloads/file.pdf"} (highlights exact item in File Explorer)"#,
+        always_compact: false,
+    },
+    CapabilityCard {
+        keywords: &[
+            "create",
+            "make",
+            "new",
+            "folder",
+            "file",
+            "save",
+            "write",
+            "append",
+            "add",
+            "note",
+            "copy",
+            "move",
+            "rename",
+            "organize",
+            "backup",
+            "banao",
+            "bana",
+            "likho",
+            "rakh",
+            "dal",
+            "shift",
+            "badlo",
+            "naam",
+            "नया",
+            "बनाओ",
+            "सेव",
+            "कॉपी",
+            "मूव",
+            "नाम",
+        ],
+        schema: r#"file_write (STRICTLY NO DELETE & NO OVERWRITE):
+  - {"action":"create_folder","path":"desktop/Project Notes"}
+  - {"action":"create_file","path":"desktop/Project Notes/todo.md","content":"text"} (fails if exists)
+  - {"action":"append_file","path":"desktop/Project Notes/todo.md","content":"\nmore text"}
+  - {"action":"save_clipboard_to_file","path":"documents/clip.txt","append":false} (local, private)
+  - {"action":"copy_path","from":"downloads/a.pdf","to":"documents/Archive/a.pdf"}
+  - {"action":"move_path","from":"downloads/a.pdf","to":"documents/Archive/a.pdf"} (same-drive rename only)"#,
+        always_compact: false,
+    },
+    CapabilityCard {
+        keywords: &[
+            "window",
+            "windows",
+            "open",
+            "running",
+            "active",
+            "clipboard",
+            "copied",
+            "paste",
+            "time",
+            "date",
+            "system",
+            "info",
+            "check",
+            "see",
+            "dekho",
+            "kya",
+            "konsa",
+            "kaunsi",
+            "कौनसा",
+            "क्या",
+            "क्लिपबोर्ड",
+            "समय",
+            "तारीख",
+            "देखो",
+        ],
+        schema: r#"awareness:
+  - {"action":"list_windows"} (lists open redacted window titles)
+  - {"action":"get_clipboard"} (reads redacted clipboard preview)
+  - {"action":"set_clipboard","text":"clean text"}
+  - {"action":"system_info"} (local date/time, OS, user folder roots)"#,
+        always_compact: false,
+    },
+    CapabilityCard {
+        keywords: &[
+            "click",
+            "press",
+            "button",
+            "tab",
+            "menu",
+            "ui",
+            "screen",
+            "control",
+            "inspect",
+            "see",
+            "dialog",
+            "dabao",
+            "बटन",
+            "क्लिक",
+            "टैब",
+            "मेनू",
+            "स्क्रीन",
+        ],
+        schema: r#"ui_automation (safe UIA; blocks delete/remove/uninstall/format/power buttons):
+  - {"action":"inspect_ui"} (reads active window interactive control labels)
+  - {"action":"click_ui_element","name":"Save"}"#,
+        always_compact: false,
+    },
 ];
+
+pub fn redact_observation(raw: &str, max_chars: usize) -> String {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in raw.lines() {
+        let clean = redact_sensitive_line(line, 260);
+        if clean.is_empty() {
+            continue;
+        }
+        if used + clean.len() + 1 > max_chars {
+            out.push("…(truncated)".to_string());
+            break;
+        }
+        used += clean.len() + 1;
+        out.push(clean);
+    }
+    out.join("\n")
+}
 
 /// Strips query strings, emails, and long secret-like tokens before sending any window title to AI.
 pub fn redact_sensitive_title(raw: &str) -> String {
+    redact_sensitive_line(raw, 96)
+}
+
+pub fn redact_sensitive_line(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let mut cleaned = String::with_capacity(trimmed.len().min(96));
+    let cap = max_chars.max(32);
+    let mut cleaned = String::with_capacity(trimmed.len().min(cap));
     for token in trimmed.split_whitespace() {
-        if cleaned.len() >= 96 {
+        if cleaned.len() >= cap {
             break;
         }
         let lower = token.to_ascii_lowercase();
@@ -511,11 +698,30 @@ pub fn retrieve_context(
         .map(|(_, _, card)| card.schema)
         .collect();
 
-    let mut sections = Vec::with_capacity(4);
+    let mut sections = Vec::with_capacity(5);
     sections.push(format!(
         "Relevant allowed actions (use ONLY these):\n- {}",
         chosen.join("\n- ")
     ));
+    let custom_apps = crate::storage::load_workspace().custom_apps;
+    if !custom_apps.is_empty() {
+        let names: Vec<String> = custom_apps
+            .iter()
+            .take(24)
+            .map(|a| {
+                let alias = a.alias.trim();
+                if alias.is_empty() {
+                    a.name.trim().to_ascii_lowercase()
+                } else {
+                    format!("{} ({})", a.name.trim(), alias)
+                }
+            })
+            .collect();
+        sections.push(format!(
+            "User custom apps (usable via open_app app_id): {}",
+            names.join(", ")
+        ));
+    }
 
     if let Some(title) = active_window_title {
         let safe = redact_sensitive_title(title);

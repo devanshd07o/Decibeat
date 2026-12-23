@@ -1,13 +1,17 @@
 //! Mode 3: Advanced Multi-Step AI Voice Computer Use with minimal local RAG,
 //! shell-free allowlisted Win32 execution, and mandatory confirmation for destructive actions.
 
+pub mod apps;
 pub mod executor;
+pub mod files;
 pub mod planner;
 pub mod rag;
 pub mod schema;
+pub mod uia;
 
 use serde::Serialize;
 
+use executor::{ExecutionContext, StepObservation};
 use schema::{action_label, first_gate_index, ControlAction, ControlPlan};
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +39,70 @@ pub struct StepFailure {
     pub completed_labels: Vec<String>,
     pub failed_label: String,
     pub error: String,
+}
+
+pub struct TurnExecOutcome {
+    pub executed_steps: usize,
+    pub observations: Vec<StepObservation>,
+    pub pending: Option<PendingControlPlan>,
+}
+
+/// Runs a single ReAct agent turn's validated steps sequentially using a persistent
+/// `ExecutionContext` so cross-turn window awareness stays intact.
+/// Pauses immediately before any Tier 2 action requiring user confirmation.
+pub fn run_turn_steps(
+    summary: &str,
+    steps: &[ControlAction],
+    ctx: &mut ExecutionContext,
+    session_is_current: impl Fn() -> bool,
+) -> TurnExecOutcome {
+    let gate_at = first_gate_index(steps);
+    let mut observations = Vec::with_capacity(steps.len());
+    let mut executed = 0usize;
+    for (idx, step) in steps.iter().enumerate() {
+        if !session_is_current() {
+            break;
+        }
+        if gate_at == Some(idx) {
+            let remaining = steps[idx..].to_vec();
+            let labels = remaining.iter().map(action_label).collect::<Vec<_>>();
+            return TurnExecOutcome {
+                executed_steps: executed,
+                observations,
+                pending: Some(PendingControlPlan {
+                    summary: summary.to_string(),
+                    step_labels: labels,
+                    executed_count: executed,
+                    remaining_steps: remaining,
+                }),
+            };
+        }
+        let obs = executor::execute_action_observed(step, ctx);
+        let ok = obs.ok;
+        observations.push(obs);
+        if ok {
+            executed += 1;
+        } else {
+            // Pause remaining steps in this turn so the next AI turn sees the real error and adapts.
+            break;
+        }
+    }
+    TurnExecOutcome {
+        executed_steps: executed,
+        observations,
+        pending: None,
+    }
+}
+
+pub fn format_observations(obs: &[StepObservation]) -> String {
+    obs.iter()
+        .map(|o| {
+            let tag = if o.ok { "OK" } else { "ERR" };
+            let detail = rag::redact_observation(&o.detail, 900);
+            format!("[{tag}] {}: {detail}", o.label)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Executes validated benign steps sequentially and pauses BEFORE the first Tier 2 step
@@ -99,10 +167,16 @@ pub fn run_steps_until_gate(
 }
 
 /// Executes explicitly user-confirmed remaining steps (still strictly validated & shell-free).
-pub fn run_confirmed_steps(plan: &PendingControlPlan) -> Result<ControlOutcome, String> {
+pub fn run_confirmed_steps(
+    plan: &PendingControlPlan,
+    session: u64,
+) -> Result<ControlOutcome, String> {
     let mut executed = 0usize;
     let mut ctx = executor::ExecutionContext::default();
     for step in &plan.remaining_steps {
+        if crate::auth::control_session() != Some(session) {
+            return Err("Control session ended.".into());
+        }
         let clean = schema::validate_action(step)?;
         executor::execute_action_with_ctx(&clean, &mut ctx)?;
         executed += 1;

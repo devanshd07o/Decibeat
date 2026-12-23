@@ -30,37 +30,40 @@ export function DictionaryView({
     <>
       <div className="view-head">
         <div>
-          <h1 className="view-title">Lexicon</h1>
+          <h1 className="view-title">Dictionary</h1>
           <p className="view-sub">
-            Teach Decibeat how to spell names and words you use often.
+            Teach Decibeat how to spell names, terms, and brands you say often.
           </p>
         </div>
+        <span className="count-pill tabular">{words.length} saved</span>
       </div>
 
-      <div className="sheet-card form-stack">
-        <div className="input-row">
-          <input
-            type="text"
-            className="input"
-            value={dictInput}
-            onChange={(e) => onInputChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") onAdd();
-            }}
-            placeholder="Add words, separated by commas"
-          />
-          <button
-            type="button"
-            className="btn btn--primary"
-            disabled={!dictInput.trim() || busy === "settings"}
-            onClick={onAdd}
-          >
-            <PlusIcon />
-            Add words
-          </button>
-        </div>
+      <div className="tool-bar-strip">
+        <label className="sr-only" htmlFor="dict-add-input">Words to remember (comma-separated)</label>
+        <input
+          id="dict-add-input"
+          type="text"
+          className="input"
+          value={dictInput}
+          onChange={(e) => onInputChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && dictInput.trim()) onAdd();
+          }}
+          placeholder="Add one or more words, comma-separated (e.g. Decibeat, Bengaluru)"
+        />
+        <button
+          type="button"
+          className="btn btn--primary"
+          disabled={!dictInput.trim() || busy === "settings"}
+          onClick={onAdd}
+        >
+          <PlusIcon />
+          Add words
+        </button>
+      </div>
 
-        {words.length > 6 && (
+      {words.length > 6 && (
+        <div className="tool-filter-row">
           <div className="search-wrap">
             <span className="search-icon">
               <SearchIcon />
@@ -68,36 +71,43 @@ export function DictionaryView({
             <input
               type="search"
               className="search-input"
+              aria-label="Filter saved words"
               value={dictFilter}
               onChange={(e) => onFilterChange(e.target.value)}
               placeholder="Filter saved words…"
             />
           </div>
-        )}
-      </div>
+          {dictFilter.trim() && (
+            <span className="meta-line tabular">Showing {filtered.length} of {words.length}</span>
+          )}
+        </div>
+      )}
 
       {filtered.length === 0 ? (
-        <div className="timeline">
+        <div className="empty-inline">
           <p className="empty-state">
-            {words.length ? "No matching words." : "Try adding your name or company."}
+            {words.length
+              ? "No matching words."
+              : "No custom words yet. Add your name, product names, or local places separated by commas."}
           </p>
         </div>
       ) : (
-        <div className="word-grid">
+        <ul className="word-grid" aria-label="Saved dictionary words">
           {filtered.map((word) => (
-            <div key={word} className="word-cell">
+            <li key={word} className="word-cell">
               <span>{word}</span>
               <button
                 type="button"
-                className="btn btn--ghost"
+                className="btn-link btn-remove-word"
                 aria-label={`Remove ${word}`}
                 onClick={() => onRemove(word)}
               >
                 <XIcon />
+                <span className="sr-only">Remove</span>
               </button>
-            </div>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
     </>
   );

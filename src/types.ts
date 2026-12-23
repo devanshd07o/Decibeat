@@ -5,7 +5,7 @@ export type LanguageMode =
   | "hindi";
 
 export type DictationPhase = "idle" | "recording" | "refining" | "error";
-export type VoiceMode = "dictate" | "action" | "computer_use";
+export type VoiceMode = "dictate" | "action" | "computer_use" | "research";
 
 export interface PendingControlPlan {
   summary: string;
@@ -15,19 +15,22 @@ export interface PendingControlPlan {
 
 export type ViewId =
   | "studio"
+  | "action"
+  | "website"
+  | "privacy"
+  | "terms"
   | "archive"
   | "dictionary"
   | "snippets"
   | "styles"
+  | "control"
   | "shortcuts"
-  | "insights"
   | "scratchpad"
-  | "transforms"
   | "engine";
 
 export type HandleStyle = "bump" | "capsule";
 export type HandleEdge = "top" | "bottom" | "left" | "right";
-export type TransitionStyle = "nib_flow" | "sea_glass_swell" | "edge_morph" | "subtle";
+export type TransitionStyle = "off" | "nib_flow" | "sea_glass_swell" | "edge_morph" | "subtle";
 export type Provider = "gemini" | "groq" | "openai" | "xai" | "anthropic" | "openrouter" | "cerebras" | "mistral";
 
 export interface Writer {
@@ -36,7 +39,14 @@ export interface Writer {
   useProviderAudio: boolean;
 }
 
+export interface ActionTemplate {
+  name: string;
+  instruction: string;
+}
+
 export interface AppSettings {
+  actionTemplates: ActionTemplate[];
+  activeActionTemplate: string;
   writer: Writer | null;
   transitionStyle: TransitionStyle;
   languageMode: LanguageMode;
@@ -54,6 +64,7 @@ export interface AppSettings {
   modeDictateHotkey: string;
   modeActionHotkey: string;
   modeControlHotkey: string;
+  modeResearchHotkey: string;
   dictionary: string[];
   preferredCodingLang: string;
   autoPaste: boolean;
@@ -62,14 +73,16 @@ export interface AppSettings {
   handleStyle: HandleStyle;
   handleEdge: HandleEdge;
   autoHideFullscreen: boolean;
+  notesEnhance: boolean;
   overlayX: number | null;
   overlayY: number | null;
+  onboardingCompleted: boolean;
 }
 
 export interface KeyStatus {
   configured: boolean;
   keyCount: number;
-  previews: string[];
+  environmentFallback?: boolean;
   source: "vault" | "env" | "none" | string;
 }
 
@@ -95,6 +108,7 @@ export interface DictationStatus {
 }
 
 export interface HistoryEntry {
+  mode?: VoiceMode | null;
   id: number;
   timestampMs: number;
   durationMs: number;
@@ -139,7 +153,14 @@ export interface Capabilities {
   hasSpeech: boolean;
   actionModeReady: boolean;
   computerUseReady: boolean;
+  controlSignedIn: boolean;
   noteAiReady: boolean;
+}
+
+export interface AuthStatus {
+  email: string;
+  signedIn: boolean;
+  displayName: string;
 }
 
 export interface PersonalProfile {
@@ -155,6 +176,39 @@ export interface PersonalProfile {
   extraNote: string;
 }
 
+export interface ResearchNote {
+  id: number;
+  timestampMs: number;
+  title: string;
+  prompt: string;
+  body: string;
+  rawBody?: string;
+  tags: string[];
+  pinned: boolean;
+  modelUsed: string;
+}
+
+export interface CustomApp {
+  id: number;
+  name: string;
+  alias: string;
+  target: string;
+  category: string;
+}
+
+export interface DiscoveredApp {
+  name: string;
+  target: string;
+  source: string;
+}
+
+export interface ControlAuditEntry {
+  timestampMs: number;
+  summary: string;
+  executedSteps: number;
+  ok: boolean;
+}
+
 export interface WorkspaceSnapshot {
   pets?: PetProgress;
   history: HistoryEntry[];
@@ -162,6 +216,9 @@ export interface WorkspaceSnapshot {
   styles: AppStyleProfile[];
   profile: PersonalProfile;
   dailyWords?: Record<string, number>;
+  notes: ResearchNote[];
+  customApps: CustomApp[];
+  controlLog: ControlAuditEntry[];
   stats: UsageStats;
 }
 
@@ -179,9 +236,11 @@ export interface BootstrapPayload {
   capabilities: Capabilities;
   status: DictationStatus;
   workspace: WorkspaceSnapshot;
+  auth: AuthStatus;
   availableGeminiModels: string[];
   availableGroqModels: string[];
   availableSpeechModels: string[];
   availableHotkeys: string[];
+  hotkeyConflicts: string[];
   taskbarEdge: HandleEdge | null;
 }

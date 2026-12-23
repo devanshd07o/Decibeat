@@ -274,3 +274,46 @@ export function KeyboardIcon(props: IconProps) {
     </SvgIcon>
   );
 }
+
+export function MonitorIcon(props: IconProps) {
+  return <SvgIcon {...props}><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M12 17v4m-4 0h8" /></SvgIcon>;
+}
+
+export function LockIcon(props: IconProps) {
+  return <SvgIcon {...props}><rect x="5" y="10" width="14" height="11" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></SvgIcon>;
+}
+
+export function GlobeIcon(props: IconProps) {
+  return <SvgIcon {...props}><circle cx="12" cy="12" r="10" />
+    <ellipse cx="12" cy="12" rx="4" ry="10" /><path d="M2 12h20" /></SvgIcon>;
+}
+
+export function ShieldCheckIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+      <path d="m9 12 2 2 4-4" />
+    </SvgIcon>
+  );
+}
+
+export function KeyRoundIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" />
+      <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />
+    </SvgIcon>
+  );
+}
+
+export function ScaleIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <path d="M12 3v18" />
+      <path d="m19 8 3 8a5 5 0 0 1-6 0zV7" />
+      <path d="M3 7h1a17 17 0 0 0 8-2 17 17 0 0 0 8 2h1" />
+      <path d="m5 8 3 8a5 5 0 0 1-6 0zV7" />
+      <path d="M7 21h10" />
+    </SvgIcon>
+  );
+}

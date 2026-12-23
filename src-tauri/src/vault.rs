@@ -20,17 +20,6 @@ pub fn parse_api_keys(raw: &str) -> Vec<String> {
     keys
 }
 
-pub fn mask_key(key: &str) -> String {
-    let trimmed = key.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 8 {
-        return "••••••••".to_string();
-    }
-    let prefix: String = chars.iter().take(4).collect();
-    let suffix: String = chars.iter().rev().take(4).rev().collect();
-    format!("{prefix}••••{suffix}")
-}
-
 #[cfg(windows)]
 mod platform {
     use std::ptr;
@@ -174,6 +163,27 @@ pub(crate) fn load_keys_with_source(
     Ok((Vec::new(), "none"))
 }
 
+pub(crate) fn desktop_credential(id: &str) -> Result<Option<String>, String> {
+    platform::load_secret(&format!("Decibeat/GoogleOAuth/Desktop/{id}"))
+}
+
+#[cfg(all(windows, any(test, feature = "local-setup")))]
+pub(crate) fn provision_desktop(id: &str, value: &str) -> Result<(), &'static str> {
+    if let Some(existing) = desktop_credential(id).map_err(|_| "Vault unavailable")? {
+        return if existing == value {
+            Ok(())
+        } else {
+            Err("A different credential already exists. Nothing was changed.")
+        };
+    }
+    platform::save_secret(&format!("Decibeat/GoogleOAuth/Desktop/{id}"), value)
+        .map_err(|_| "Cannot provision")?;
+    match desktop_credential(id) {
+        Ok(Some(saved)) if saved == value => Ok(()),
+        _ => Err("Could not verify the saved credential"),
+    }
+}
+
 pub fn save_provider(provider: Provider, raw: &str) -> Result<usize, String> {
     save_keys(provider.credentials().0, raw)
 }
@@ -195,7 +205,7 @@ pub fn load_groq_keys_with_source() -> Result<(Vec<String>, &'static str), Strin
 pub struct KeyStatus {
     pub configured: bool,
     pub key_count: usize,
-    pub previews: Vec<String>,
+    pub environment_fallback: bool,
     pub source: String,
 }
 
@@ -206,7 +216,8 @@ fn build_key_status(target: &str, env_name: &str) -> KeyStatus {
         Ok((keys, source)) => KeyStatus {
             configured: !keys.is_empty(),
             key_count: keys.len(),
-            previews: keys.iter().map(|k| mask_key(k)).collect(),
+            environment_fallback: source == "vault"
+                && std::env::var(env_name).is_ok_and(|s| !parse_api_keys(&s).is_empty()),
             source: source.to_string(),
         },
         Err(err) => {
@@ -214,8 +225,8 @@ fn build_key_status(target: &str, env_name: &str) -> KeyStatus {
             KeyStatus {
                 configured: false,
                 key_count: 0,
-                previews: Vec::new(),
-                source: "none".to_string(),
+                environment_fallback: false,
+                source: "unavailable".to_string(),
             }
         }
     }
@@ -241,8 +252,17 @@ mod tests {
     }
 
     #[test]
-    fn masks_keys_without_leaking_middle() {
-        assert_eq!(mask_key("AIzaSy1234567890ABCD"), "AIza••••ABCD");
-        assert_eq!(mask_key("short"), "••••••••");
+    fn vault_status_exposes_only_connection_metadata() {
+        let value = serde_json::to_value(KeyStatus {
+            configured: true,
+            key_count: 2,
+            environment_fallback: true,
+            source: "vault".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"configured":true,"keyCount":2,"environmentFallback":true,"source":"vault"})
+        );
     }
 }

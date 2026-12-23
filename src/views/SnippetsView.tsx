@@ -18,80 +18,88 @@ export function SnippetsView({
   onAdd: () => void;
   onDelete: (id: number) => void;
 }) {
+  const canSave = Boolean(trigger.trim() && expansion.trim());
+
   return (
     <>
       <div className="view-head">
         <div>
-          <h1 className="view-title">Macros</h1>
+          <h1 className="view-title">Saved Phrases</h1>
           <p className="view-sub">
-            Say a phrase or local <code>/command</code> to expand offline with zero AI calls.
+            Map short spoken phrases to full text locally after dictation.
           </p>
         </div>
+        <span className="count-pill tabular">{snippets.length} saved</span>
       </div>
 
-      <div className="sheet-card form-stack">
-        <div className="two-col">
-          <label className="field">
-            <span className="field-label">What you say</span>
-            <input
-              type="text"
-              className="input"
-              value={trigger}
-              onChange={(e) => onTriggerChange(e.target.value)}
-              placeholder="e.g. my email or /linkedin"
-            />
-          </label>
-          <label className="field">
-            <span className="field-label">What Decibeat types</span>
-            <input
-              type="text"
-              className="input"
-              value={expansion}
-              onChange={(e) => onExpansionChange(e.target.value)}
-              placeholder="e.g. https://linkedin.com/in/your-name"
-            />
-          </label>
-        </div>
+      <form
+        className="snippet-form-strip"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (canSave) onAdd();
+        }}
+      >
+        <label className="field">
+          <span className="field-label">What you say</span>
+          <input
+            type="text"
+            className="input"
+            value={trigger}
+            onChange={(e) => onTriggerChange(e.target.value)}
+            placeholder="my email"
+          />
+        </label>
+        <span className="snippet-arrow" aria-hidden="true">→</span>
+        <label className="field">
+          <span className="field-label">What Decibeat types</span>
+          <input
+            type="text"
+            className="input"
+            value={expansion}
+            onChange={(e) => onExpansionChange(e.target.value)}
+            placeholder="name@example.com"
+          />
+        </label>
+        <button type="submit" className="btn btn--primary snippet-save-btn" disabled={!canSave}>
+          <PlusIcon />
+          Save phrase
+        </button>
+      </form>
+
+      <details className="preferences-options tool-help-collapse">
+        <summary>How matching works</summary>
         <p className="helper-note">
-          Triggers starting with <code>/</code> expand locally without an API call. Unknown commands leave a clean <code>[COMMAND]</code> placeholder.
+          <strong>Spoken phrases</strong> (like <code>my email</code>) expand whole-phrase matches locally after dictation.{" "}
+          <strong>Slash triggers</strong> (like <code>/linkedin</code>) work in both Dictate and AI Action — exact speech runs offline with zero AI call.
         </p>
-        <div className="actions-inline">
-          <button
-            type="button"
-            className="btn btn--primary"
-            disabled={!trigger.trim() || !expansion.trim()}
-            onClick={onAdd}
-          >
-            <PlusIcon />
-            Add macro
-          </button>
-        </div>
-      </div>
+      </details>
 
-      <div className="timeline">
-        {snippets.length === 0 ? (
-          <p className="empty-state">
-            Try “my email” or “/linkedin” for instant offline expansion.
-          </p>
-        ) : (
-          snippets.map((snip) => (
-            <div key={snip.id} className="list-row">
-              <div className="list-main">
-                <p className="list-title">{snip.trigger}</p>
-                <p className="list-sub">{snip.expansion}</p>
+      {snippets.length === 0 ? (
+        <div className="empty-inline">
+          <p className="empty-state">No saved phrases yet. Add one above to reuse emails, links, or sign-offs.</p>
+        </div>
+      ) : (
+        <div className="timeline-ledger" aria-label="Saved phrase mappings">
+          {snippets.map((snip) => (
+            <div key={snip.id} className="ledger-row snippet-row">
+              <div className="snippet-map">
+                <strong className="snippet-trigger">{snip.trigger}</strong>
+                <span className="snippet-arrow-inline" aria-hidden="true">→</span>
+                <span className="snippet-expansion">{snip.expansion}</span>
               </div>
               <button
                 type="button"
-                className="btn btn--ghost"
+                className="btn-link btn-link--danger"
+                aria-label={`Delete ${snip.trigger}`}
                 onClick={() => onDelete(snip.id)}
               >
                 <XIcon />
                 Delete
               </button>
             </div>
-          ))
-        )}
-      </div>
+          ))}
+        </div>
+      )}
     </>
   );
 }

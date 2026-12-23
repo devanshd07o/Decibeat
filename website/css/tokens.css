@@ -1,0 +1,219 @@
+/* Decibeat Design Tokens — Sea-Glass Mineral (matches desktop src/styles.css & BRANDING.md).
+ * Font: self-hosted Plus Jakarta Sans Variable (headings/UI) + Windows Segoe/Nirmala UI (body & Devanagari)
+ *       + Cascadia Mono (hash, code, shortcuts).
+ * UI control patterns adapted from Uiverse Galaxy (https://github.com/uiverse-io/galaxy, MIT).
+ */
+
+@font-face {
+  font-family: "Plus Jakarta Sans Variable";
+  src: url("../assets/plus-jakarta-sans-latin-wght-normal.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+
+  /* Sea-Glass Mineral light surfaces */
+  --bg-canvas: #eaf1f2;
+  --surface: #ffffff;
+  --surface-wash: #eef5f5;
+  --deck: #e0ecec;
+  --deck-deep: #d4e3e4;
+
+  /* Deep Pine focal stage (matches desktop --pine-cta #112427) */
+  --pine: #112427;
+  --pine-surface: #173034;
+  --pine-panel: #0c1a1d;
+  --pine-ink: #f2f8f8;
+  --pine-ink-mid: #c1d5d8;
+  --pine-ink-muted: #98b2b6;
+  --pine-border: rgba(226, 242, 244, 0.14);
+  --pine-border-strong: rgba(226, 242, 244, 0.28);
+
+  /* Ink hierarchy (all >= 4.5:1 on both --bg-canvas and --surface) */
+  --ink: #102022;
+  --ink-petrol: #082e34;
+  --ink-wordmark: #11353b;
+  --ink-mid: #43585b;
+  --ink-muted: #4e6366;
+
+  /* Brand Accent — Lagoon Teal + sparing Ice Aqua */
+  --teal: #0d7c7b;
+  --teal-hover: #095f5e;
+  --teal-bright: #14a3a3;
+  --teal-soft: rgba(13, 124, 123, 0.10);
+  --teal-tint: #dcebeb;
+  --teal-border: rgba(13, 124, 123, 0.28);
+  --teal-ring: rgba(13, 124, 123, 0.22);
+  --wave-bar: #6fd3d2;
+  --wave-mark: rgba(111, 211, 210, 0.28);
+  --wave-ripple: rgba(13, 124, 123, 0.055);
+  --dot-mineral: rgba(13, 124, 123, 0.11);
+  --aqua: #0ea5e9;
+
+  /* Hairline borders */
+  --border: rgba(16, 32, 34, 0.12);
+  --border-strong: rgba(16, 32, 34, 0.24);
+  --border-input: rgba(16, 32, 34, 0.20);
+  --overlay: rgba(16, 32, 34, 0.56);
+
+  /* Companion pet aura tokens */
+  --pet-tempo: #e89149;
+  --pet-lyra: #22b89a;
+  --pet-riff: #f08a3e;
+  --pet-orion: #3b9ef0;
+  --pet-zenith: #8e6ce8;
+  --pet-classic: #0d7c7b;
+
+  /* Feedback */
+  --error: #9f1239;
+  --on-accent: #ffffff;
+  --on-pine: #ffffff;
+  --pattern-a: rgba(13, 124, 123, 0.08);
+  --pattern-b: rgba(255, 255, 255, 0.60);
+  --stage-shadow: rgba(17, 36, 39, 0.16);
+  --stage-shadow-dark: rgba(0, 0, 0, 0.34);
+
+  /* Strict 8px spacing scale (4px micro-step only) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 16px;
+  --sp-4: 24px;
+  --sp-5: 32px;
+  --sp-6: 48px;
+  --sp-7: 64px;
+  --sp-8: 88px;
+
+  /* Sharp utilitarian radii */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-full: 999px;
+
+  /* Typography pairing */
+  --font-head: "Plus Jakarta Sans Variable", "Segoe UI Variable Display", "Nirmala UI", system-ui, sans-serif;
+  --font-body: "Segoe UI Variable Text", "Plus Jakarta Sans Variable", "Nirmala UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+
+  /* Type scale */
+  --fs-xs: 0.8125rem;
+  --fs-sm: 0.875rem;
+  --fs-base: 1rem;
+  --fs-lead: clamp(1.02rem, 0.98rem + 0.25vw, 1.15rem);
+  --fs-lg: 1.25rem;
+  --fs-xl: clamp(1.6rem, 1.2rem + 1.8vw, 2.3rem);
+  --fs-h1: clamp(2.15rem, 1.35rem + 3.2vw, 3.6rem);
+
+  /* Motion */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-press: cubic-bezier(0.2, 0.8, 0.25, 1);
+  --dur-fast: 160ms;
+  --dur-med: 240ms;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  overflow-x: clip;
+  scroll-behavior: smooth;
+  scroll-padding-top: 72px;
+  font-family: var(--font-body);
+  font-synthesis: none;
+  color: var(--ink);
+  background: var(--bg-canvas);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100svh;
+  overflow-x: clip;
+  display: flex;
+  flex-direction: column;
+  font-size: var(--fs-base);
+  line-height: 1.58;
+  color: var(--ink);
+  background: var(--bg-canvas);
+}
+
+body > main {
+  flex: 1 0 auto;
+}
+
+img {
+  max-width: 100%;
+  display: block;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+h1, h2, h3, h4 {
+  font-family: var(--font-head);
+  margin: 0;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+
+p {
+  margin: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@keyframes wave-pulse {
+  0%, 100% { transform: scaleY(0.28); }
+  50% { transform: scaleY(1); }
+}
+
+@keyframes cursor-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+@keyframes panel-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

@@ -455,6 +455,15 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a Windows recording device, does not record"]
+    fn default_microphone_is_available() {
+        let device = cpal::default_host()
+            .default_input_device()
+            .expect("no default input");
+        assert!(device.default_input_config().is_ok());
+    }
+
+    #[test]
     fn encodes_valid_pcm_wav_header() {
         let wav = encode_wav_i16(&[0.0, 0.5, -0.5, 1.0], 16_000);
         assert_eq!(&wav[0..4], b"RIFF");

@@ -36,6 +36,9 @@ const PET_TRAITS = [
   "Royal crown hover",
 ];
 
+const ZENITH_NORMAL_DAYS = 8;
+const ZENITH_HEAVY_DAYS = 5;
+const ZENITH_HEAVY_XP = 500;
 const day = 86400000;
 const calendarDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 function localDay(ms: number) {
@@ -62,7 +65,7 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
   const [beat, play] = useState<"Play a beat" | "Wait…" | "Tap!">("Play a beat");
   const today = localDay(now);
   const days = new Set((progress.days ?? []).filter(d => d > today - 30 && d <= today));
-  const goal = until[4] ? 7 : 15;
+  const goal = until[4] ? 7 : ZENITH_NORMAL_DAYS;
   const start = until[4] ? localDay(until[4] - 30 * day) : today - 30;
   const count = [...days].filter(d => d > start).length;
   const renewed = start > today;
@@ -70,11 +73,29 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
   const level = unlockedZenith ? 5 : Math.min(4, goals.filter(g => xp >= g).length);
   const next = goals[level];
   const remaining = Math.max(0, goal - count);
+  const heavyLeft = Math.max(0, ZENITH_HEAVY_DAYS - count);
+  const heavyReady = !until[4] && xp >= ZENITH_HEAVY_XP && heavyLeft > 0;
   const target = unlockedZenith && renewed ? "Zenith renewed" : unlockedZenith ? "Zenith unlocked" :
-    !remaining ? (until[4] ? "Dictate or win to renew Zenith" : "Dictate or win to unlock Zenith") :
-    `${remaining} more ${remaining === 1 ? "day" : "days"} to ${until[4] ? "renew " : ""}Zenith`;
+    (!remaining && xp >= 300) || (until[4] && !remaining) || (heavyLeft === 0 && xp >= ZENITH_HEAVY_XP)
+      ? (until[4] ? "Dictate or win to renew Zenith" : "Dictate or win to unlock Zenith")
+      : until[4]
+        ? `${remaining} more ${remaining === 1 ? "day" : "days"} to renew Zenith`
+        : `${count}/${ZENITH_NORMAL_DAYS} days · or ${heavyLeft}d at ${ZENITH_HEAVY_XP} XP`;
   const available = (i: number) => !i || until[i] > now;
   const pet = available(selected) ? selected : 0;
+
+  function lockReason(i: number): string {
+    if (i === 4) {
+      if (until[4]) {
+        return `${remaining} more active ${remaining === 1 ? "day" : "days"} needed to renew Zenith.`;
+      }
+      return `Zenith unlocks at 300 XP + ${ZENITH_NORMAL_DAYS} active days (or ${ZENITH_HEAVY_XP} XP + ${ZENITH_HEAVY_DAYS} days). You have ${xp} XP and ${count} active ${count === 1 ? "day" : "days"}.`;
+    }
+    if (xp < goals[i]) {
+      return `${names[i]} unlocks at ${goals[i]} XP (${goals[i] - xp} XP left).`;
+    }
+    return `Win one beat game below to renew ${names[i]} for 30 days.`;
+  }
 
   useEffect(() => {
     const tomorrow = new Date(now).setHours(24,0,0,0);
@@ -125,7 +146,7 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
     }
     if (action === "todaystat") {
       const total = todayNotes.reduce((sum, h) => sum + words(h.refinedText), 0);
-      return say(`Today: ${todayNotes.length} captures · ${total} words.`);
+      return say(`Today: ${todayNotes.length} dictations · ${total} words.`);
     }
     if (action === "export") {
       if (!todayNotes.length) return say("No dictations today.");
@@ -161,8 +182,8 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
           {avatar(pet)}
           <span className="pet-progress">
             <strong>{names[pet]} <small>Level {level} · {ranks[level-1]}</small></strong>
-            <span className="pet-track"><span style={{width: `${Math.min(100, xp / (next || xp) * 100)}%`}} /></span>
-            <small><b>{xp} XP</b>{next && xp < next ? ` · ${next-xp} to ${names[level]}` : " · " + target}</small>
+            <span className="pet-track"><span style={{width: `${Math.min(100, xp < 300 ? xp / (next || 300) * 100 : unlockedZenith ? 100 : (count / goal) * 100)}%`}} /></span>
+            <small><b>{xp} XP</b>{next && xp < next ? ` · ${next-xp} to ${names[level]}` : ` · ${target}`}{heavyReady ? " (ready soon!)" : ""}</small>
           </span>
           <span className="pet-open">Pets & play ›</span>
         </span>
@@ -190,16 +211,21 @@ export function PetClub({ progress, history, enabled, onEnable, onChange }: {
         </div>
         <p>{enabled ? "Hover over the edge bar. Click your pet to record, then click again to finish. Click the strip beside your pet to tuck it away in Decibeat." : "Enable the edge bar to use your pet for dictation."}</p>
         <div className="pet-list">
-          {names.map((name, i) => (
-            <button type="button" key={name} disabled={busy || !available(i)}
-              aria-pressed={pet === i} data-tip={PET_TRAITS[i]} onClick={() => void update(i)}>
-              {avatar(i)}{name}
-              <small>{!i ? "Always" : available(i) ? `${Math.ceil((until[i]-now)/86400000)}d left` : i === 4 ? (remaining ? `${remaining} days` : "Renew") : xp < goals[i] ? `${goals[i]} XP` : "Renew"}</small>
-            </button>
-          ))}
+          {names.map((name, i) => {
+            const open = available(i);
+            return (
+              <button type="button" key={name} disabled={busy} aria-disabled={!open}
+                className={!open ? "pet-btn--locked" : undefined}
+                aria-pressed={pet === i} data-tip={open ? PET_TRAITS[i] : lockReason(i)}
+                onClick={() => open ? void update(i) : say(lockReason(i))}>
+                {avatar(i)}{name}
+                <small>{!i ? "Always" : open ? `${Math.ceil((until[i]-now)/86400000)}d left` : i === 4 ? (until[4] ? `${remaining}d left` : `${count}/${ZENITH_NORMAL_DAYS}d`) : xp < goals[i] ? `${goals[i]} XP` : "Renew"}</small>
+              </button>
+            );
+          })}
         </div>
         <p>Earn 5 XP per dictation or 10 per win, plus 15 for your first activity each day. Pets last 30 days. One win renews Lyra, Riff and Orion.</p>
-        <p>Unlock Zenith with 300 XP and 15 active days in 30. Any 7 active days in the next term renew access for 30 more days.</p>
+        <p>Unlock Zenith with <strong>300 XP + {ZENITH_NORMAL_DAYS} active days</strong> (normal use) or <strong>{ZENITH_HEAVY_XP} XP + {ZENITH_HEAVY_DAYS} active days</strong> (heavy use). Any 7 active days in the next term renew it for 30 more days.</p>
         {!enabled && <button className="btn" onClick={onEnable}>Enable pets on the edge bar</button>}
         <button className="btn beat-game" data-hit={beat === "Tap!"} disabled={busy} onClick={tap}>
           {beat}

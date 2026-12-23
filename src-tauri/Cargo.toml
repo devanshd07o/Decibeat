@@ -1,6 +1,6 @@
 [package]
 name = "decibeat"
-version = "0.5.0"
+version = "0.5.8"
 description = "Decibeat - Lightweight native-first AI voice dictation"
 authors = ["Decibeat"]
 edition = "2021"
@@ -8,6 +8,13 @@ edition = "2021"
 [lib]
 name = "decibeat_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+local-setup = []
+
+[[example]]
+name = "repair_decibeat"
+required-features = ["local-setup"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -17,6 +24,9 @@ tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23"
+getrandom = "0.4"
+sha2 = "0.11"
+url = "2.5"
 cpal = "0.18"
 dirs = "7"
 time = { version = "0.3", features = ["local-offset"] }
@@ -26,6 +36,7 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 windows = { version = "0.62", features = [
+    "ApplicationModel",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security_Credentials",
@@ -38,6 +49,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

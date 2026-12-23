@@ -3,6 +3,14 @@
 
 use super::schema::ControlAction;
 
+/// Structured result fed back to the Mode 3 multi-turn agent loop after every step.
+#[derive(Debug, Clone)]
+pub struct StepObservation {
+    pub label: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
 /// Tracks the target window across chained steps in a single plan so
 /// `OpenApp -> TypeText` or `focus_app -> snap_left` stay locked onto the right app.
 #[derive(Debug, Default, Clone)]
@@ -207,8 +215,19 @@ mod platform {
         Ok(())
     }
 
-    fn send_single_vk(vk: VIRTUAL_KEY) -> Result<(), String> {
-        send_combo(&[vk])
+    fn send_combo_repeat(keys: &[VIRTUAL_KEY], count: u8) -> Result<(), String> {
+        let times = count.clamp(1, 10);
+        for i in 0..times {
+            send_combo(keys)?;
+            if i + 1 < times {
+                thread::sleep(Duration::from_millis(45));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_single_vk_repeat(vk: VIRTUAL_KEY, count: u8) -> Result<(), String> {
+        send_combo_repeat(&[vk], count)
     }
 
     fn active_work_rect(hwnd: HWND) -> Option<RECT> {
@@ -474,24 +493,36 @@ mod platform {
     pub fn execute_action(
         action: &ControlAction,
         ctx: &mut ExecutionContext,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         match action {
             ControlAction::OpenApp { app_id } => {
-                let target =
-                    lookup_app(app_id).ok_or_else(|| format!("Unsupported app id: {app_id}"))?;
                 let before: HashSet<isize> = enumerate_external_windows()
                     .into_iter()
                     .map(|(h, _)| h.0 as isize)
                     .collect();
-                shell_open(target)?;
-                if let Some(hwnd) =
-                    wait_for_launched_window(&before, app_window_hints(app_id), 2_200)
+                let mut hints: Vec<String> = app_window_hints(app_id)
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                if let Some(target) = lookup_app(app_id) {
+                    shell_open(target)?;
+                } else if let Some((display, custom_target)) =
+                    super::super::apps::find_custom_app_target(app_id)
                 {
+                    super::super::apps::launch_custom_target(&custom_target)?;
+                    hints.push(display.to_ascii_lowercase());
+                } else {
+                    return Err(format!("Unsupported app id: {app_id}"));
+                }
+                let hint_refs: Vec<&str> = hints.iter().map(String::as_str).collect();
+                if let Some(hwnd) = wait_for_launched_window(&before, &hint_refs, 2_200) {
                     bring_to_front(hwnd);
                     ctx.last_hwnd = Some(hwnd.0 as isize);
                     thread::sleep(Duration::from_millis(120));
+                    let title = super::super::rag::redact_sensitive_title(&window_title(hwnd));
+                    return Ok(format!("Opened {app_id} (window: '{title}')"));
                 }
-                Ok(())
+                Ok(format!("Launched {app_id} (window still loading)"))
             }
             ControlAction::OpenUrl { target } => {
                 let safe = validate_http_url(target)?;
@@ -507,7 +538,7 @@ mod platform {
                 ) {
                     ctx.last_hwnd = Some(hwnd.0 as isize);
                 }
-                Ok(())
+                Ok(format!("Opened URL {safe}"))
             }
             ControlAction::WebSearch { engine, query } => {
                 let base = lookup_search_base(engine)
@@ -526,24 +557,32 @@ mod platform {
                 ) {
                     ctx.last_hwnd = Some(hwnd.0 as isize);
                 }
-                Ok(())
+                Ok(format!("Searched {engine} for '{query}'"))
             }
             ControlAction::TypeText { text } => {
                 let target = if let Some(hwnd) = ctx.last_hwnd.and_then(is_valid_external_hwnd) {
                     bring_to_front(hwnd);
                     thread::sleep(Duration::from_millis(60));
-                    Some(crate::win32_ops::TargetWindow {
-                        hwnd: hwnd.0 as isize,
-                        title: window_title(hwnd),
-                    })
+                    crate::win32_ops::capture_foreground_window()
+                        .filter(|w| w.hwnd == hwnd.0 as isize)
                 } else {
                     crate::win32_ops::capture_foreground_window()
                         .filter(|w| crate::win32_ops::is_external_window(w.hwnd))
                 };
-                let _ = crate::win32_ops::inject_text(text, target.as_ref())?;
-                Ok(())
+                let title = target
+                    .as_ref()
+                    .map(|t| super::super::rag::redact_sensitive_title(&t.title))
+                    .unwrap_or_default();
+                let outcome = crate::win32_ops::inject_text(text, target.as_ref(), false)?;
+                if outcome != crate::win32_ops::PasteOutcome::Confirmed {
+                    return Ok("Paste unconfirmed. Check the editor before typing again.".into());
+                }
+                Ok(format!(
+                    "Typed {} chars into '{title}'",
+                    text.chars().count()
+                ))
             }
-            ControlAction::SendShortcut { keys } => {
+            ControlAction::SendShortcut { keys, count } => {
                 if let Some(hwnd) = ctx.last_hwnd.and_then(is_valid_external_hwnd) {
                     if unsafe { GetForegroundWindow() } != hwnd {
                         bring_to_front(hwnd);
@@ -554,13 +593,18 @@ mod platform {
                 for k in keys {
                     vks.push(map_vk(k)?);
                 }
-                send_combo(&vks)
+                let times = count.unwrap_or(1);
+                send_combo_repeat(&vks, times)?;
+                Ok(format!("Pressed {} (x{times})", keys.join("+")))
             }
             ControlAction::WindowControl {
                 operation,
                 target_title,
-            } => execute_window_op(operation, target_title.as_deref(), ctx),
-            ControlAction::MediaKey { operation } => {
+            } => {
+                execute_window_op(operation, target_title.as_deref(), ctx)?;
+                Ok(format!("Window {operation} ok"))
+            }
+            ControlAction::MediaKey { operation, count } => {
                 let vk = match operation.as_str() {
                     "volume_up" => VK_VOLUME_UP,
                     "volume_down" => VK_VOLUME_DOWN,
@@ -571,7 +615,9 @@ mod platform {
                     "stop_media" => VK_MEDIA_STOP,
                     _ => return Err("Unsupported media operation.".to_string()),
                 };
-                send_single_vk(vk)
+                let times = count.unwrap_or(1);
+                send_single_vk_repeat(vk, times)?;
+                Ok(format!("Media {operation} (x{times})"))
             }
             ControlAction::OpenSettings { page } => {
                 let uri = lookup_settings(page)
@@ -585,23 +631,122 @@ mod platform {
                     bring_to_front(hwnd);
                     ctx.last_hwnd = Some(hwnd.0 as isize);
                 }
-                Ok(())
+                Ok(format!("Opened {page} settings"))
             }
             ControlAction::SystemAction { operation } => match operation.as_str() {
-                "screenshot" => send_combo(&[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(u16::from(b'S'))]),
-                "clipboard_history" => send_combo(&[VK_LWIN, VIRTUAL_KEY(u16::from(b'V'))]),
-                "emoji_picker" => send_combo(&[VK_LWIN, VK_OEM_PERIOD]),
-                "task_view" => send_combo(&[VK_LWIN, VK_TAB]),
+                "screenshot" => {
+                    send_combo(&[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(u16::from(b'S'))])?;
+                    Ok("Triggered screenshot snipping tool".to_string())
+                }
+                "clipboard_history" => {
+                    send_combo(&[VK_LWIN, VIRTUAL_KEY(u16::from(b'V'))])?;
+                    Ok("Opened clipboard history".to_string())
+                }
+                "emoji_picker" => {
+                    send_combo(&[VK_LWIN, VK_OEM_PERIOD])?;
+                    Ok("Opened emoji picker".to_string())
+                }
+                "task_view" => {
+                    send_combo(&[VK_LWIN, VK_TAB])?;
+                    Ok("Opened task view".to_string())
+                }
                 "lock" => unsafe {
-                    LockWorkStation().map_err(|err| format!("Failed to lock workstation: {err}"))
+                    LockWorkStation()
+                        .map_err(|err| format!("Failed to lock workstation: {err}"))?;
+                    Ok("Locked workstation".to_string())
                 },
                 _ => Err("Unsupported system action.".to_string()),
             },
-            ControlAction::Power { operation } => execute_power(operation),
-            ControlAction::WaitMs { ms } => {
-                thread::sleep(Duration::from_millis((*ms).clamp(50, 3_000)));
-                Ok(())
+            ControlAction::Power { operation } => {
+                execute_power(operation)?;
+                Ok(format!("Triggered power: {operation}"))
             }
+            ControlAction::WaitMs { ms } => {
+                let clamped = (*ms).clamp(50, 3_000);
+                thread::sleep(Duration::from_millis(clamped));
+                Ok(format!("Waited {clamped}ms"))
+            }
+            ControlAction::ListFiles {
+                path,
+                sort,
+                extension,
+                limit,
+            } => {
+                super::super::files::list_files(path, sort.as_deref(), extension.as_deref(), *limit)
+            }
+            ControlAction::SearchFiles {
+                root,
+                query,
+                extension,
+                limit,
+            } => super::super::files::search_files(
+                root,
+                query.as_deref(),
+                extension.as_deref(),
+                *limit,
+            ),
+            ControlAction::ReadFile { path } => super::super::files::read_file_text(path),
+            ControlAction::CreateFolder { path } => super::super::files::create_folder(path),
+            ControlAction::CreateFile { path, content } => {
+                super::super::files::create_file(path, content)
+            }
+            ControlAction::AppendFile { path, content } => {
+                super::super::files::append_file(path, content)
+            }
+            ControlAction::SaveClipboardToFile { path, append } => {
+                let clip = crate::win32_ops::read_clipboard_text(64 * 1024)
+                    .ok_or_else(|| "Clipboard is empty or has no text.".to_string())?;
+                if *append {
+                    super::super::files::append_file(path, &clip)
+                } else {
+                    super::super::files::create_file(path, &clip)
+                }
+            }
+            ControlAction::CopyPath { from, to } => super::super::files::copy_path(from, to),
+            ControlAction::MovePath { from, to } => super::super::files::move_path(from, to),
+            ControlAction::OpenPath { path } => {
+                let before: HashSet<isize> = enumerate_external_windows()
+                    .into_iter()
+                    .map(|(h, _)| h.0 as isize)
+                    .collect();
+                let (msg, _) = super::super::files::open_path(path)?;
+                if let Some(hwnd) = wait_for_launched_window(&before, &[], 1_400) {
+                    ctx.last_hwnd = Some(hwnd.0 as isize);
+                }
+                Ok(msg)
+            }
+            ControlAction::RevealPath { path } => super::super::files::reveal_path(path),
+            ControlAction::ListWindows => {
+                let wins = enumerate_external_windows();
+                let safe: Vec<String> = wins
+                    .into_iter()
+                    .map(|(_, t)| super::super::rag::redact_sensitive_title(&t))
+                    .filter(|t| !t.is_empty())
+                    .take(16)
+                    .collect();
+                if safe.is_empty() {
+                    Ok("No external open windows detected.".to_string())
+                } else {
+                    Ok(format!("Open windows: {}", safe.join(" | ")))
+                }
+            }
+            ControlAction::GetClipboard => match crate::win32_ops::read_clipboard_text(1_200) {
+                Some(raw) => {
+                    let safe = super::super::rag::redact_observation(&raw, 900);
+                    Ok(format!("Clipboard text (redacted preview):\n{safe}"))
+                }
+                None => Ok("Clipboard is empty or contains non-text data.".to_string()),
+            },
+            ControlAction::SetClipboard { text } => {
+                crate::win32_ops::copy_text_to_clipboard(text)?;
+                Ok(format!(
+                    "Copied {} chars to clipboard",
+                    text.chars().count()
+                ))
+            }
+            ControlAction::InspectUi => super::super::uia::inspect_active_ui(24),
+            ControlAction::ClickUiElement { name } => super::super::uia::invoke_ui_element(name),
+            ControlAction::SystemInfo => Ok(super::super::files::system_info_summary()),
         }
     }
 }
@@ -617,7 +762,7 @@ mod platform {
     pub fn execute_action(
         _action: &ControlAction,
         _ctx: &mut ExecutionContext,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         Err("Desktop control is currently implemented on Windows only.".to_string())
     }
 }
@@ -626,16 +771,35 @@ pub fn list_open_window_titles() -> Vec<String> {
     platform::list_open_window_titles()
 }
 
+pub fn execute_action_observed(
+    action: &ControlAction,
+    ctx: &mut ExecutionContext,
+) -> StepObservation {
+    let label = super::schema::action_label(action);
+    match platform::execute_action(action, ctx) {
+        Ok(detail) => StepObservation {
+            label,
+            ok: true,
+            detail,
+        },
+        Err(err) => StepObservation {
+            label,
+            ok: false,
+            detail: err,
+        },
+    }
+}
+
 pub fn execute_action_with_ctx(
     action: &ControlAction,
     ctx: &mut ExecutionContext,
 ) -> Result<(), String> {
-    platform::execute_action(action, ctx)
+    platform::execute_action(action, ctx).map(|_| ())
 }
 
 pub fn execute_action(action: &ControlAction) -> Result<(), String> {
     let mut ctx = ExecutionContext::default();
-    platform::execute_action(action, &mut ctx)
+    platform::execute_action(action, &mut ctx).map(|_| ())
 }
 
 #[cfg(test)]

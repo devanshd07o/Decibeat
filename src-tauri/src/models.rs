@@ -77,7 +77,7 @@ impl Provider {
         let (target, env) = self.credentials();
         let (keys, _) = vault::load_keys_with_source(target, env)?;
         if keys.is_empty() {
-            return Err(format!("Add a {} key in Preferences.", self.name()));
+            return Err(format!("Add a {} key in Settings.", self.name()));
         }
         Ok(keys)
     }
@@ -300,7 +300,7 @@ impl Writer {
         if !self.provider.compatible(&self.model)
             || (self.use_provider_audio && !matches!(self.provider, OpenAI | Xai))
         {
-            return Err("Choose a compatible model in Preferences.".into());
+            return Err("Choose a compatible model in Settings.".into());
         }
         Ok(())
     }
@@ -375,7 +375,7 @@ impl Writer {
                     form = form.text("filler_words", "true");
                     "stt"
                 }
-                _ => return Err("Choose a speech service in Preferences.".into()),
+                _ => return Err("Choose a speech service in Settings.".into()),
             };
             let file = multipart::Part::bytes(wav.to_vec())
                 .file_name("dictation.wav")

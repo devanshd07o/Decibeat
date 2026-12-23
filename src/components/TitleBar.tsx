@@ -1,7 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import wordmark from "../assets/decibeat-wordmark-ui.png";
-import { PanelLeftIcon } from "./Icons";
+import { PanelLeftIcon, PowerIcon } from "./Icons";
 
 function safeWindow() {
   try {
@@ -12,11 +12,15 @@ function safeWindow() {
 }
 
 export function TitleBar({
+  account,
   sidebarOpen,
+  showSidebarToggle = true,
   onToggleSidebar,
   onError,
 }: {
+  account?: React.ReactNode;
   sidebarOpen: boolean;
+  showSidebarToggle?: boolean;
   onToggleSidebar: () => void;
   onError: (msg: string) => void;
 }) {
@@ -36,23 +40,41 @@ export function TitleBar({
     void invoke("close_to_tray").catch((e) => onError(String(e)));
   };
 
+  const handleQuit = () => {
+    void invoke("quit_app").catch((e) => onError(String(e)));
+  };
+
   return (
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-left">
-        <button
-          type="button"
-          className={sidebarOpen ? "tb-btn tb-sidebar tb-sidebar--on" : "tb-btn tb-sidebar"}
-          aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
-          aria-expanded={sidebarOpen}
-          onClick={onToggleSidebar}
-        >
-          <PanelLeftIcon />
-        </button>
+        {showSidebarToggle && (
+          <button
+            type="button"
+            className={sidebarOpen ? "tb-btn tb-sidebar tb-sidebar--on" : "tb-btn tb-sidebar"}
+            aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            aria-expanded={sidebarOpen}
+            onClick={onToggleSidebar}
+          >
+            <PanelLeftIcon />
+          </button>
+        )}
         <div className="titlebar-drag" data-tauri-drag-region>
           <img src={wordmark} alt="Decibeat" className="titlebar-title" draggable={false} />
         </div>
       </div>
       <div className="titlebar-controls">
+        {account}
+        <button
+          type="button"
+          className="tb-btn tb-btn--quit"
+          aria-label="Quit Decibeat"
+          title="Quit Decibeat completely"
+          onClick={handleQuit}
+        >
+          <PowerIcon />
+          <span className="tb-quit-label">Quit</span>
+        </button>
+        <span className="tb-divider" aria-hidden="true" />
         <button
           type="button"
           className="tb-btn"

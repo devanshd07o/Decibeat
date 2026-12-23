@@ -30,6 +30,7 @@ export const EMPTY_CAPABILITIES: Capabilities = {
   hasSpeech: false,
   actionModeReady: false,
   computerUseReady: false,
+  controlSignedIn: false,
   noteAiReady: false,
 };
 
@@ -38,6 +39,9 @@ export const EMPTY_WORKSPACE: WorkspaceSnapshot = {
   snippets: [],
   styles: [],
   profile: EMPTY_PROFILE,
+  notes: [],
+  customApps: [],
+  controlLog: [],
   stats: {
     totalWords: 0,
     totalSessions: 0,
@@ -97,4 +101,43 @@ export function dateBucket(ms: number): string {
 export function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
   return typeof err === "string" ? err : "Unexpected error";
+}
+
+/**
+ * Display-only cleanup for legacy saved replies that still contain decorative Markdown.
+ * Protects fenced/inline code blocks, URLs, dunders, and formulas without rewriting stored data.
+ */
+export function formatReplyForDisplay(text: string): string {
+  if (!text) return text;
+  const lines = text.split("\n");
+  let inFence = false;
+  return lines
+    .map((line) => {
+      const trimmed = line.trimStart();
+      if (/^(```|~~~)/.test(trimmed)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+      let out = line.replace(/^(\s{0,3})#{1,6}[ \t]+(.+)$/, "$1$2");
+      out = out.replace(/^([ \t]*)\*([ \t]+)(?!\*+\s*$)(.+)$/, "$1-$2$3");
+      // Split out inline code spans and URLs before stripping decorative emphasis.
+      const parts = out.split(/(`[^`]+`|https?:\/\/[^\s<>]+|www\.[^\s<>]+)/gi);
+      return parts
+        .map((part, idx) => {
+          if (idx % 2 === 1) return part;
+          return part
+            .replace(/<(u|ins)>([^<]+)<\/\1>/gi, "$2")
+            .replace(/(^|[\s([{"'“‘:—\-])\*\*([^\s*](?:.*?\S)?)\*\*(?=$|[\s)\]}"'”’.,!?;:—\-।])/g, "$1$2")
+            .replace(
+              /(^|[\s([{"'“‘:—\-])__([^\s_](?:.*?\S)?)__(?=$|[\s)\]}"'”’.,!?;:—\-।])/g,
+              (full, pre: string, inner: string) =>
+                /^[a-z0-9_]+$/i.test(inner) && (inner.includes("_") || /^(init|name|main|str|repr|dict|file|class|post_init)$/i.test(inner))
+                  ? full
+                  : `${pre}${inner}`,
+            );
+        })
+        .join("");
+    })
+    .join("\n");
 }

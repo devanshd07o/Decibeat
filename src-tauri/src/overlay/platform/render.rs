@@ -163,23 +163,36 @@ pub(super) fn draw_minimal_shell(cell: &mut [f32; 4], px: f32, py: f32, s: Shell
             s.aura.body.2,
             body_a * s.aura.body.3,
         );
-        // Ultra-crisp top hairline glass reflection (zero muddy vertical wash)
+        // Recessed lower edge and a narrow catchlight on the upper bevel.
+        let lower = (1. - ((d / s.ss + 1.1) / 1.7).abs()).max(0.) * vy;
+        blend_pm(
+            cell,
+            s.aura.shadow.0,
+            s.aura.shadow.1,
+            s.aura.shadow.2,
+            lower * 0.27,
+        );
+        let glint = (1. - (d / s.ss + 1.6).abs()).max(0.) * (1. - vy);
+        blend_pm(cell, 1., 1., 1., glint * s.aura.sheen_alpha);
         if vy < 0.34 && d < -0.5 * s.ss {
             let sheen = (1.0 - vy / 0.34).powi(2) * s.aura.sheen_alpha;
             blend_pm(cell, 1.0, 1.0, 1.0, sheen * body_a);
         }
     }
 
-    // Precision hairline perimeter border
+    // Precision hairline: pet rim-tint on the lit top edge, saturated border below.
     let rim_w = 0.72 * s.ss;
     let rim = (1.0 - (d + 0.35 * s.ss).abs() / rim_w).clamp(0.0, 1.0);
     if rim > 0.001 {
+        let vy = ((py - (s.cy - s.hh)) / (s.hh * 2.0).max(1.0)).clamp(0.0, 1.0);
+        let b = (s.aura.border.0, s.aura.border.1, s.aura.border.2);
+        let c = mix_rgb(s.aura.rim_tint, b, vy);
         blend_pm(
             cell,
-            s.aura.border.0,
-            s.aura.border.1,
-            s.aura.border.2,
-            rim * s.aura.border.3,
+            c.0,
+            c.1,
+            c.2,
+            rim * s.aura.border.3 * (0.85 - 0.2 * vy),
         );
     }
 }
@@ -775,18 +788,7 @@ pub(super) fn render_toast_backdrop(
         hw,
         hh,
         rad,
-        aura: AuraPalette {
-            // Borderless pill: zero whitish outline, crisp soft shadow for depth.
-            border: (0.0, 0.0, 0.0, 0.0),
-            sheen_alpha: if dark_bg { 0.14 } else { 0.08 },
-            shadow: (
-                aura.shadow.0,
-                aura.shadow.1,
-                aura.shadow.2,
-                aura.shadow.3 * 0.55,
-            ),
-            ..aura
-        },
+        aura,
         ss,
     };
 
@@ -807,6 +809,73 @@ pub(super) fn render_toast_backdrop(
         }
     }
     (pixels, aura)
+}
+
+/// Glass mode/status chip tinted by the active pet's aura (same shell as Dock & Switcher).
+pub(super) fn render_hud_chip_backdrop(
+    out_w: i32,
+    out_h: i32,
+    dark_bg: bool,
+    pet_id: Option<usize>,
+    dot_rgb: (f32, f32, f32),
+    scale: f32,
+) -> (Vec<u8>, (f32, f32, f32)) {
+    let factor = BUMP_SS;
+    let w = out_w * factor;
+    let h = out_h * factor;
+    let ss = factor as f32;
+    let aura = aura_for(pet_id, dark_bg);
+    let mut ss_buf = vec![[0.0f32; 4]; (w * h) as usize];
+
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let margin = 2.6 * ss; // room for the lift shadow
+    let hw = (cx - margin).max(2.0);
+    let hh = (cy - margin).max(2.0);
+    let shell = ShellSpec {
+        cx,
+        cy,
+        hw,
+        hh,
+        rad: hh,
+        aura,
+        ss,
+    };
+
+    // Mode dot harmonised with the coat; sits centred in the left cap.
+    let dot_col = mix_rgb(dot_rgb, aura.primary, 0.45);
+    let dot_r = (3.4 * scale).clamp(2.6, 5.2) * ss;
+    let dot_cx = cy;
+    let reach = dot_r + 4.0 * ss;
+
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let cell = &mut ss_buf[(y * w + x) as usize];
+            draw_minimal_shell(cell, px, py, shell);
+
+            let (dx, dy) = (px - dot_cx, py - cy);
+            if dx.abs() > reach || dy.abs() > reach {
+                continue;
+            }
+            let dd = dx.hypot(dy) - dot_r;
+            if dd > 0.0 {
+                let glow = (1.0 - dd / (3.2 * ss)).clamp(0.0, 1.0).powi(2) * 0.30;
+                blend_pm(cell, dot_col.0, dot_col.1, dot_col.2, glow);
+            }
+            let da = (0.5 - dd / (0.9 * ss)).clamp(0.0, 1.0);
+            if da > 0.0 {
+                blend_pm(cell, dot_col.0, dot_col.1, dot_col.2, da);
+                let spec = (1.0 - ((dx + 0.3 * dot_r).hypot(dy + 0.3 * dot_r)) / (0.45 * dot_r))
+                    .clamp(0.0, 1.0);
+                blend_pm(cell, 1.0, 1.0, 1.0, spec * 0.5 * da);
+            }
+        }
+    }
+
+    let (_, _, pixels) = downsample_n(&ss_buf, out_w, out_h, factor);
+    (pixels, aura.ink)
 }
 
 pub(super) fn downsample_n(

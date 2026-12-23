@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // Keep the render thread independent of workspace locks and disk access.
 static EQUIPPED: AtomicU64 = AtomicU64::new(0);
 pub const RANKS: [u32; 5] = [0, 30, 90, 180, 300];
+pub const ZENITH_NORMAL_DAYS: usize = 8;
+pub const ZENITH_HEAVY_DAYS: usize = 5;
+pub const ZENITH_HEAVY_XP: u32 = 500;
 const MONTH: u64 = 30 * 86_400_000;
 
 pub(crate) fn local_day(ms: u64) -> i32 {
@@ -75,7 +78,9 @@ impl Progress {
         }
         let end = self.until[4];
         if end == 0 {
-            if self.days.len() >= 15 && self.xp >= RANKS[4] {
+            let normal_ok = self.days.len() >= ZENITH_NORMAL_DAYS && self.xp >= RANKS[4];
+            let heavy_ok = self.days.len() >= ZENITH_HEAVY_DAYS && self.xp >= ZENITH_HEAVY_XP;
+            if normal_ok || heavy_ok {
                 self.until[4] = now + MONTH;
             }
         } else {
@@ -126,19 +131,22 @@ fn unlock_expire_renew() {
     assert_eq!(p.days.len(), 1);
     assert!(p.play(None, start + 39001).is_err());
     assert!(p.play(Some(4), start + 40000).is_err());
-    for i in 1..14 {
+    for i in 1..4 {
         p.earn(start + i * day, false);
     }
     assert_eq!(p.until[4], 0);
-    p.earn(start + 14 * day, false);
-    let end = start + 44 * day;
+    // Day 5 pushes XP from 475 -> 495 (still < 500), next activity unlocks heavy-use Zenith.
+    p.earn(start + 4 * day, false);
+    assert_eq!(p.until[4], 0);
+    p.earn(start + 4 * day + 1000, false);
+    let end = start + 34 * day + 1000;
     assert_eq!(p.until[4], end);
-    p.play(Some(4), start + 14 * day).unwrap();
-    for i in 15..=21 {
+    p.play(Some(4), start + 4 * day + 2000).unwrap();
+    for i in 5..=11 {
         p.earn(start + i * day, false);
     }
     assert_eq!(p.until[4], end + MONTH);
-    p.earn(start + 22 * day, false);
+    p.earn(start + 12 * day, false);
     assert_eq!(p.until[4], end + MONTH);
     assert!(p.play(Some(4), end + MONTH).is_err());
     for i in 0..7 {
@@ -154,11 +162,37 @@ fn unlock_expire_renew() {
 }
 
 #[test]
-fn one_dictation_a_day_is_enough() {
-    let mut p = Progress::default();
-    for i in 0..15 {
-        p.earn(1_800_000_000_000 + i * 2 * 86_400_000, false);
+fn heavy_use_unlocks_zenith_in_five_days_and_normal_in_eight() {
+    let start = 1_800_000_000_000;
+    let day = 86_400_000;
+
+    let mut heavy = Progress::default();
+    for d in 0..5 {
+        heavy.earn(start + d * day, false);
+        for hit in 1..=8 {
+            heavy.earn(start + d * day + hit * 1000, true);
+        }
     }
-    assert_eq!(p.xp, 300);
-    assert!(p.until[4] > 0);
+    assert_eq!(heavy.days.len(), 5);
+    assert_eq!(heavy.xp, 500);
+    assert!(heavy.until[4] > 0);
+
+    let mut almost = Progress::default();
+    for d in 0..4 {
+        almost.earn(start + d * day, true);
+    }
+    almost.xp = 600;
+    almost.earn(start + 3 * day + 2000, true);
+    assert_eq!(almost.days.len(), 4);
+    assert_eq!(almost.until[4], 0);
+
+    let mut normal = Progress::default();
+    for d in 0..8 {
+        normal.earn(start + d * 2 * day, false);
+        normal.earn(start + d * 2 * day + 1000, true);
+        normal.earn(start + d * 2 * day + 2000, true);
+    }
+    assert_eq!(normal.days.len(), 8);
+    assert_eq!(normal.xp, 320);
+    assert!(normal.until[4] > 0);
 }

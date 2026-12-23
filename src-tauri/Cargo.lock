@@ -568,18 +568,21 @@ dependencies = [
 
 [[package]]
 name = "decibeat"
-version = "0.5.0"
+version = "0.5.8"
 dependencies = [
  "base64 0.23.1",
  "cpal",
  "dirs",
+ "getrandom 0.4.4",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "time",
  "tokio",
+ "url",
  "windows",
  "winreg",
 ]

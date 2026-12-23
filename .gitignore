@@ -22,3 +22,5 @@ desktop.ini
 .vscode/*
 !.vscode/extensions.json
 .idea/
+
+packaging/out/

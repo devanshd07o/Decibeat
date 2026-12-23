@@ -4,9 +4,38 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PLAN_STEPS: usize = 24;
+pub const MAX_AGENT_TURNS: usize = 8;
+pub const MAX_TOTAL_AGENT_STEPS: usize = 32;
 pub const MAX_TOTAL_WAIT_MS: u64 = 12_000;
-const MAX_TEXT_LEN: usize = 2_000;
+const MAX_TEXT_LEN: usize = 4_000;
 const MAX_QUERY_LEN: usize = 240;
+const MAX_REPEAT_COUNT: u8 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Continue,
+    Done,
+    AskUser,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTurn {
+    #[serde(default = "default_status_done")]
+    pub status: AgentStatus,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub steps: Vec<ControlAction>,
+}
+
+fn default_status_done() -> AgentStatus {
+    AgentStatus::Done
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +70,8 @@ pub enum ControlAction {
     },
     SendShortcut {
         keys: Vec<String>,
+        #[serde(default)]
+        count: Option<u8>,
     },
     WindowControl {
         operation: String,
@@ -49,6 +80,8 @@ pub enum ControlAction {
     },
     MediaKey {
         operation: String,
+        #[serde(default)]
+        count: Option<u8>,
     },
     OpenSettings {
         page: String,
@@ -62,6 +95,69 @@ pub enum ControlAction {
     WaitMs {
         ms: u64,
     },
+    // --- Non-destructive File Manager ---
+    ListFiles {
+        path: String,
+        #[serde(default)]
+        sort: Option<String>,
+        #[serde(default)]
+        extension: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    SearchFiles {
+        root: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        extension: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ReadFile {
+        path: String,
+    },
+    CreateFolder {
+        path: String,
+    },
+    CreateFile {
+        path: String,
+        content: String,
+    },
+    AppendFile {
+        path: String,
+        content: String,
+    },
+    SaveClipboardToFile {
+        path: String,
+        #[serde(default)]
+        append: bool,
+    },
+    CopyPath {
+        from: String,
+        to: String,
+    },
+    MovePath {
+        from: String,
+        to: String,
+    },
+    OpenPath {
+        path: String,
+    },
+    RevealPath {
+        path: String,
+    },
+    // --- Awareness, Clipboard & Safe UI Automation ---
+    ListWindows,
+    GetClipboard,
+    SetClipboard {
+        text: String,
+    },
+    InspectUi,
+    ClickUiElement {
+        name: String,
+    },
+    SystemInfo,
 }
 
 /// Allowlisted desktop apps mapped to fixed shell-free ShellExecuteW targets.
@@ -336,7 +432,7 @@ pub fn action_tier(action: &ControlAction) -> ActionTier {
         {
             ActionTier::ConfirmRequired
         }
-        ControlAction::SendShortcut { keys } => {
+        ControlAction::SendShortcut { keys, .. } => {
             let norm: Vec<String> = keys.iter().map(|k| normalize_key_alias(k)).collect();
             let has = |k: &str| norm.iter().any(|x| x == k);
             // Gate destructive/system/Run-dialog combos so AI cannot bypass allowlist via WIN+R.
@@ -361,7 +457,7 @@ pub fn action_tier(action: &ControlAction) -> ActionTier {
 pub fn first_gate_index(steps: &[ControlAction]) -> Option<usize> {
     let has_shell_input = steps.iter().any(|s| match s {
         ControlAction::TypeText { .. } => true,
-        ControlAction::SendShortcut { keys } => {
+        ControlAction::SendShortcut { keys, .. } => {
             let norm: Vec<String> = keys.iter().map(|k| normalize_key_alias(k)).collect();
             norm.iter().any(|k| k == "ENTER")
                 || (norm.iter().any(|k| k == "CTRL") && norm.iter().any(|k| k == "V"))
@@ -398,7 +494,13 @@ pub fn action_label(action: &ControlAction) -> String {
         }
         ControlAction::WebSearch { engine, .. } => format!("Search {engine}"),
         ControlAction::TypeText { .. } => "Type text".to_string(),
-        ControlAction::SendShortcut { keys } => format!("Press {}", keys.join("+")),
+        ControlAction::SendShortcut { keys, count } => {
+            let base = format!("Press {}", keys.join("+"));
+            match count {
+                Some(n) if *n > 1 => format!("{base} x{n}"),
+                _ => base,
+            }
+        }
         ControlAction::WindowControl {
             operation,
             target_title,
@@ -409,11 +511,36 @@ pub fn action_label(action: &ControlAction) -> String {
                 format!("Window {operation}")
             }
         }
-        ControlAction::MediaKey { operation } => format!("Media {operation}"),
+        ControlAction::MediaKey { operation, count } => match count {
+            Some(n) if *n > 1 => format!("Media {operation} x{n}"),
+            _ => format!("Media {operation}"),
+        },
         ControlAction::OpenSettings { page } => format!("Open {page} settings"),
         ControlAction::SystemAction { operation } => format!("System {operation}"),
         ControlAction::Power { operation } => format!("Power: {operation}"),
         ControlAction::WaitMs { ms } => format!("Wait {ms}ms"),
+        ControlAction::ListFiles { path, .. } => format!("List files ({path})"),
+        ControlAction::SearchFiles { root, query, .. } => {
+            let q = query.as_deref().unwrap_or("*").trim();
+            format!("Search files in {root}: {q}")
+        }
+        ControlAction::ReadFile { path } => format!("Read {path}"),
+        ControlAction::CreateFolder { path } => format!("Create folder {path}"),
+        ControlAction::CreateFile { path, .. } => format!("Create file {path}"),
+        ControlAction::AppendFile { path, .. } => format!("Append file {path}"),
+        ControlAction::SaveClipboardToFile { path, .. } => {
+            format!("Save clipboard to {path}")
+        }
+        ControlAction::CopyPath { from, to } => format!("Copy {from} -> {to}"),
+        ControlAction::MovePath { from, to } => format!("Move {from} -> {to}"),
+        ControlAction::OpenPath { path } => format!("Open {path}"),
+        ControlAction::RevealPath { path } => format!("Reveal {path}"),
+        ControlAction::ListWindows => "Inspect open windows".to_string(),
+        ControlAction::GetClipboard => "Read clipboard".to_string(),
+        ControlAction::SetClipboard { .. } => "Copy text to clipboard".to_string(),
+        ControlAction::InspectUi => "Inspect active window UI".to_string(),
+        ControlAction::ClickUiElement { name } => format!("Click '{name}'"),
+        ControlAction::SystemInfo => "Check system info".to_string(),
     }
 }
 
@@ -421,7 +548,7 @@ pub fn validate_action(action: &ControlAction) -> Result<ControlAction, String> 
     match action {
         ControlAction::OpenApp { app_id } => {
             let id = app_id.trim().to_ascii_lowercase();
-            if lookup_app(&id).is_none() {
+            if lookup_app(&id).is_none() && super::apps::find_custom_app_target(&id).is_none() {
                 return Err(format!("Unsupported app id: {id}"));
             }
             Ok(ControlAction::OpenApp { app_id: id })
@@ -449,7 +576,7 @@ pub fn validate_action(action: &ControlAction) -> Result<ControlAction, String> 
             }
             Ok(ControlAction::TypeText { text: text.clone() })
         }
-        ControlAction::SendShortcut { keys } => {
+        ControlAction::SendShortcut { keys, count } => {
             if keys.is_empty() || keys.len() > 4 {
                 return Err("Shortcuts must contain 1 to 4 keys.".to_string());
             }
@@ -461,7 +588,10 @@ pub fn validate_action(action: &ControlAction) -> Result<ControlAction, String> 
                 }
                 norm.push(up);
             }
-            Ok(ControlAction::SendShortcut { keys: norm })
+            Ok(ControlAction::SendShortcut {
+                keys: norm,
+                count: count.map(|n| n.clamp(1, MAX_REPEAT_COUNT)),
+            })
         }
         ControlAction::WindowControl {
             operation,
@@ -483,12 +613,15 @@ pub fn validate_action(action: &ControlAction) -> Result<ControlAction, String> 
                 target_title: clean_title,
             })
         }
-        ControlAction::MediaKey { operation } => {
+        ControlAction::MediaKey { operation, count } => {
             let op = operation.trim().to_ascii_lowercase();
             if !ALLOWED_MEDIA_OPS.contains(&op.as_str()) {
                 return Err(format!("Unsupported media operation: {op}"));
             }
-            Ok(ControlAction::MediaKey { operation: op })
+            Ok(ControlAction::MediaKey {
+                operation: op,
+                count: count.map(|n| n.clamp(1, MAX_REPEAT_COUNT)),
+            })
         }
         ControlAction::OpenSettings { page } => {
             let pg = page.trim().to_ascii_lowercase();
@@ -514,7 +647,118 @@ pub fn validate_action(action: &ControlAction) -> Result<ControlAction, String> 
         ControlAction::WaitMs { ms } => Ok(ControlAction::WaitMs {
             ms: (*ms).clamp(50, 3_000),
         }),
+        ControlAction::ListFiles {
+            path,
+            sort,
+            extension,
+            limit,
+        } => {
+            let p = path.trim();
+            if p.is_empty() || p.len() > 512 {
+                return Err("Invalid list_files path.".to_string());
+            }
+            Ok(ControlAction::ListFiles {
+                path: p.to_string(),
+                sort: sort.clone(),
+                extension: extension.clone(),
+                limit: limit.map(|n| n.clamp(1, 60)),
+            })
+        }
+        ControlAction::SearchFiles {
+            root,
+            query,
+            extension,
+            limit,
+        } => {
+            let r = root.trim();
+            if r.is_empty() || r.len() > 512 {
+                return Err("Invalid search_files root.".to_string());
+            }
+            Ok(ControlAction::SearchFiles {
+                root: r.to_string(),
+                query: query
+                    .as_deref()
+                    .map(|s| s.trim().chars().take(120).collect::<String>())
+                    .filter(|s| !s.is_empty()),
+                extension: extension.clone(),
+                limit: limit.map(|n| n.clamp(1, 40)),
+            })
+        }
+        ControlAction::ReadFile { path } => Ok(ControlAction::ReadFile {
+            path: non_empty_path(path, "read_file")?,
+        }),
+        ControlAction::CreateFolder { path } => Ok(ControlAction::CreateFolder {
+            path: non_empty_path(path, "create_folder")?,
+        }),
+        ControlAction::CreateFile { path, content } => {
+            if content.len() > 128 * 1024 {
+                return Err("File content exceeds safe limit.".to_string());
+            }
+            Ok(ControlAction::CreateFile {
+                path: non_empty_path(path, "create_file")?,
+                content: content.clone(),
+            })
+        }
+        ControlAction::AppendFile { path, content } => {
+            if content.len() > 128 * 1024 {
+                return Err("Append content exceeds safe limit.".to_string());
+            }
+            Ok(ControlAction::AppendFile {
+                path: non_empty_path(path, "append_file")?,
+                content: content.clone(),
+            })
+        }
+        ControlAction::SaveClipboardToFile { path, append } => {
+            Ok(ControlAction::SaveClipboardToFile {
+                path: non_empty_path(path, "save_clipboard_to_file")?,
+                append: *append,
+            })
+        }
+        ControlAction::CopyPath { from, to } => Ok(ControlAction::CopyPath {
+            from: non_empty_path(from, "copy_path.from")?,
+            to: non_empty_path(to, "copy_path.to")?,
+        }),
+        ControlAction::MovePath { from, to } => Ok(ControlAction::MovePath {
+            from: non_empty_path(from, "move_path.from")?,
+            to: non_empty_path(to, "move_path.to")?,
+        }),
+        ControlAction::OpenPath { path } => Ok(ControlAction::OpenPath {
+            path: non_empty_path(path, "open_path")?,
+        }),
+        ControlAction::RevealPath { path } => Ok(ControlAction::RevealPath {
+            path: non_empty_path(path, "reveal_path")?,
+        }),
+        ControlAction::ListWindows => Ok(ControlAction::ListWindows),
+        ControlAction::GetClipboard => Ok(ControlAction::GetClipboard),
+        ControlAction::SetClipboard { text } => {
+            if text.is_empty() || text.chars().count() > MAX_TEXT_LEN {
+                return Err("Clipboard text length out of safe bounds.".to_string());
+            }
+            Ok(ControlAction::SetClipboard { text: text.clone() })
+        }
+        ControlAction::InspectUi => Ok(ControlAction::InspectUi),
+        ControlAction::ClickUiElement { name } => {
+            let clean = name.trim();
+            if clean.is_empty() || clean.chars().count() > 80 {
+                return Err("Invalid UI element name.".to_string());
+            }
+            if super::uia::is_blocked_ui_label(clean) {
+                return Err("Clicking destructive/delete/power UI controls is blocked.".to_string());
+            }
+            Ok(ControlAction::ClickUiElement {
+                name: clean.to_string(),
+            })
+        }
+        ControlAction::SystemInfo => Ok(ControlAction::SystemInfo),
     }
+}
+
+fn non_empty_path(raw: &str, label: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if p.is_empty() || p.len() > 512 {
+        return Err(format!("Invalid path for {label}."));
+    }
+    Ok(p.to_string())
 }
 
 pub fn validate_plan(plan: ControlPlan) -> Result<ControlPlan, String> {
@@ -554,7 +798,7 @@ pub fn validate_plan(plan: ControlPlan) -> Result<ControlPlan, String> {
     })
 }
 
-pub fn parse_and_validate_plan(raw_output: &str) -> Result<ControlPlan, String> {
+fn extract_json_slice(raw_output: &str) -> &str {
     let trimmed = raw_output.trim();
     let candidate = if let Some(rest) = trimmed.strip_prefix("```json") {
         rest.trim_start_matches(['\r', '\n'])
@@ -571,7 +815,7 @@ pub fn parse_and_validate_plan(raw_output: &str) -> Result<ControlPlan, String> 
     } else {
         trimmed
     };
-    let slice = if let (Some(s), Some(e)) = (candidate.find('{'), candidate.rfind('}')) {
+    if let (Some(s), Some(e)) = (candidate.find('{'), candidate.rfind('}')) {
         if s < e {
             &candidate[s..=e]
         } else {
@@ -579,7 +823,61 @@ pub fn parse_and_validate_plan(raw_output: &str) -> Result<ControlPlan, String> 
         }
     } else {
         candidate
+    }
+}
+
+pub fn parse_and_validate_turn(raw_output: &str) -> Result<AgentTurn, String> {
+    let slice = extract_json_slice(raw_output);
+    let mut parsed: AgentTurn = serde_json::from_str(slice)
+        .map_err(|err| format!("AI returned an unsupported action plan ({err})."))?;
+    if parsed.steps.len() > MAX_PLAN_STEPS {
+        return Err(format!(
+            "Plan exceeds safe limit of {MAX_PLAN_STEPS} steps."
+        ));
+    }
+    let mut validated = Vec::with_capacity(parsed.steps.len());
+    let mut total_wait = 0u64;
+    for step in &parsed.steps {
+        let clean = validate_action(step)?;
+        if let ControlAction::WaitMs { ms } = clean {
+            total_wait = total_wait.saturating_add(ms);
+            if total_wait > MAX_TOTAL_WAIT_MS {
+                return Err("Total wait time exceeds safe limit.".to_string());
+            }
+        }
+        validated.push(clean);
+    }
+    match parsed.status {
+        AgentStatus::Continue if validated.is_empty() => {
+            return Err("AI requested continue with zero actions.".to_string());
+        }
+        AgentStatus::Unsupported => {
+            let msg = if parsed.message.trim().is_empty() {
+                "No safe desktop actions matched that request.".to_string()
+            } else {
+                parsed.message.trim().chars().take(180).collect()
+            };
+            return Err(msg);
+        }
+        _ => {}
+    }
+    parsed.summary = if parsed.summary.trim().is_empty() {
+        validated
+            .iter()
+            .take(2)
+            .map(action_label)
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    } else {
+        parsed.summary.trim().chars().take(120).collect()
     };
+    parsed.message = parsed.message.trim().chars().take(200).collect();
+    parsed.steps = validated;
+    Ok(parsed)
+}
+
+pub fn parse_and_validate_plan(raw_output: &str) -> Result<ControlPlan, String> {
+    let slice = extract_json_slice(raw_output);
     let parsed: ControlPlan = serde_json::from_str(slice)
         .map_err(|err| format!("AI returned an unsupported action plan ({err})."))?;
     validate_plan(parsed)
@@ -638,7 +936,8 @@ mod tests {
         );
         assert_eq!(
             action_tier(&ControlAction::SendShortcut {
-                keys: vec!["ALT".into(), "F4".into()]
+                keys: vec!["ALT".into(), "F4".into()],
+                count: None,
             }),
             ActionTier::ConfirmRequired
         );
@@ -739,5 +1038,31 @@ mod tests {
             r#"{"steps":[{"action":"web_search","engine":"google","query":"   "}]}"#
         )
         .is_err());
+
+        // Zero-delete invariant: destructive UI clicks & fake delete_file actions rejected
+        assert!(parse_and_validate_turn(
+            r#"{"status":"done","steps":[{"action":"delete_file","path":"desktop/a.txt"}]}"#
+        )
+        .is_err());
+        assert!(parse_and_validate_turn(
+            r#"{"status":"done","steps":[{"action":"click_ui_element","name":"Delete Forever"}]}"#
+        )
+        .is_err());
+
+        // Multi-turn continue requires steps; ask_user allows empty steps
+        assert!(parse_and_validate_turn(r#"{"status":"continue","steps":[]}"#).is_err());
+        let ask = parse_and_validate_turn(
+            r#"{"status":"ask_user","message":"2 PDFs found — which one?","steps":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(ask.status, AgentStatus::AskUser);
+
+        // File manager actions + repeat count validate cleanly
+        let fm = parse_and_validate_turn(
+            r#"{"status":"continue","summary":"Find PDF","steps":[{"action":"list_files","path":"downloads","sort":"modified_desc","extension":"pdf","limit":5},{"action":"media_key","operation":"volume_up","count":4}]}"#,
+        )
+        .unwrap();
+        assert_eq!(fm.status, AgentStatus::Continue);
+        assert_eq!(fm.steps.len(), 2);
     }
 }

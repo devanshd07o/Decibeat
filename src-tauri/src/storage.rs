@@ -15,10 +15,15 @@ pub const MAX_HISTORY_ITEMS: usize = 500;
 const MAX_CONTROL_LOG: usize = 50;
 const MAX_SNIPPETS: usize = 100;
 const MAX_STYLES: usize = 24;
+const MAX_NOTES: usize = 250;
+const MAX_CUSTOM_APPS: usize = 100;
+pub const NOTE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
+    #[serde(default)]
+    pub mode: Option<crate::settings::VoiceMode>,
     pub id: u64,
     pub timestamp_ms: u64,
     pub duration_ms: u64,
@@ -201,6 +206,46 @@ pub struct ControlAuditEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchNote {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub title: String,
+    pub prompt: String,
+    pub body: String,
+    #[serde(default)]
+    pub raw_body: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub model_used: String,
+}
+
+impl ResearchNote {
+    pub fn toggle_pin(&mut self, now_ms: u64) {
+        self.pinned = !self.pinned;
+        // An old pinned note must survive the next prune when unpinned.
+        if !self.pinned {
+            self.timestamp_ms = now_ms;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomApp {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub alias: String,
+    pub target: String,
+    #[serde(default)]
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkspaceData {
     pub pets: crate::pets::Progress,
@@ -211,6 +256,8 @@ pub struct WorkspaceData {
     pub profile: PersonalProfile,
     pub ledger: UsageLedger,
     pub control_log: VecDeque<ControlAuditEntry>,
+    pub notes: VecDeque<ResearchNote>,
+    pub custom_apps: Vec<CustomApp>,
 }
 
 impl Default for WorkspaceData {
@@ -224,6 +271,8 @@ impl Default for WorkspaceData {
             profile: PersonalProfile::default(),
             ledger: UsageLedger::default(),
             control_log: VecDeque::with_capacity(16),
+            notes: VecDeque::with_capacity(32),
+            custom_apps: Vec::new(),
         }
     }
 }
@@ -274,6 +323,24 @@ impl WorkspaceData {
             executed_steps,
             ok,
         });
+    }
+
+    /// Rolling 30-day archive prune: preserves pinned notes indefinitely.
+    pub fn prune_expired_notes(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(NOTE_RETENTION_MS);
+        self.notes.retain(|n| n.pinned || n.timestamp_ms >= cutoff);
+        if self.notes.len() > MAX_NOTES {
+            self.notes
+                .make_contiguous()
+                .sort_by_key(|n| std::cmp::Reverse(n.timestamp_ms));
+            let mut idx = self.notes.len();
+            while self.notes.len() > MAX_NOTES && idx > 0 {
+                idx -= 1;
+                if !self.notes[idx].pinned {
+                    self.notes.remove(idx);
+                }
+            }
+        }
     }
 }
 
@@ -328,12 +395,20 @@ pub fn load_workspace() -> WorkspaceData {
             }
             data.snippets.truncate(MAX_SNIPPETS);
             data.styles.truncate(MAX_STYLES);
+            data.custom_apps.truncate(MAX_CUSTOM_APPS);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            data.prune_expired_notes(now_ms);
             let max_seen_id = data
                 .history
                 .iter()
                 .map(|h| h.id)
                 .chain(data.snippets.iter().map(|s| s.id))
                 .chain(data.styles.iter().map(|st| st.id))
+                .chain(data.notes.iter().map(|n| n.id))
+                .chain(data.custom_apps.iter().map(|a| a.id))
                 .max()
                 .unwrap_or(0);
             if data.next_id <= max_seen_id {
@@ -750,6 +825,7 @@ mod tests {
         ws.pets.earn(now, false);
         ws.record_ledger(now, 42, 1200);
         ws.history.push_front(HistoryEntry {
+            mode: None,
             id: 1,
             timestamp_ms: now,
             duration_ms: 4000,
@@ -798,6 +874,7 @@ mod tests {
             .as_millis() as u64;
         let mut h = VecDeque::new();
         h.push_back(HistoryEntry {
+            mode: None,
             id: 1,
             timestamp_ms: now_ms,
             duration_ms: 4000,
@@ -812,6 +889,7 @@ mod tests {
             dismissed: false,
         });
         h.push_back(HistoryEntry {
+            mode: None,
             id: 2,
             timestamp_ms: now_ms,
             duration_ms: 2000,
@@ -878,5 +956,73 @@ mod tests {
         assert!(email_ctx.contains("Devansh"));
         assert!(email_ctx.contains("dev@example.com"));
         assert!(email_ctx.contains("linkedin.com/in/dev"));
+    }
+
+    #[test]
+    fn legacy_workspace_round_trip_preserves_history_notes_and_saved_phrases() {
+        // Older files omit the newer metadata fields. Keep the fixture in memory.
+        let legacy = r#"{
+          "history":[{"id":11,"timestampMs":100,"durationMs":900,"latencyMs":10,
+          "modelUsed":"fixture","languageLabel":"English","targetApp":"Notepad",
+          "rawText":"sample","refinedText":"Sample.","pasted":true}],
+          "notes":[{"id":12,"timestampMs":100,"title":"Example","body":"कीप","prompt":"","pinned":true}],
+          "snippets":[{"id":13,"trigger":"/hello","expansion":"Hello team"}]
+        }"#;
+        let mut workspace: WorkspaceData = serde_json::from_str(legacy).unwrap();
+        workspace.prune_expired_notes(NOTE_RETENTION_MS * 2);
+        let saved = serde_json::to_vec(&workspace).unwrap();
+        let restored: WorkspaceData = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.history[0].refined_text, "Sample.");
+        assert!(restored.history[0].pasted);
+        assert_eq!(restored.notes[0].body, "कीप");
+        assert_eq!(restored.snippets[0].expansion, "Hello team");
+    }
+
+    #[test]
+    fn prunes_unpinned_notes_older_than_30_days_only() {
+        let mut ws = WorkspaceData::default();
+        let now_ms = NOTE_RETENTION_MS + 10_000;
+        ws.notes.push_front(ResearchNote {
+            id: 1,
+            timestamp_ms: 1_000,
+            title: "Old unpinned".to_string(),
+            prompt: String::new(),
+            body: "drop me".to_string(),
+            raw_body: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            model_used: "local".to_string(),
+        });
+        ws.notes.push_front(ResearchNote {
+            id: 2,
+            timestamp_ms: 1_000,
+            title: "Old pinned".to_string(),
+            prompt: String::new(),
+            body: "keep me".to_string(),
+            raw_body: String::new(),
+            tags: Vec::new(),
+            pinned: true,
+            model_used: "local".to_string(),
+        });
+        ws.notes.push_front(ResearchNote {
+            id: 3,
+            timestamp_ms: now_ms - 1_000,
+            title: "Fresh note".to_string(),
+            prompt: String::new(),
+            body: "keep fresh".to_string(),
+            raw_body: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            model_used: "local".to_string(),
+        });
+        ws.prune_expired_notes(now_ms);
+        let ids: Vec<u64> = ws.notes.iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![3, 2]);
+        ws.notes[1].toggle_pin(now_ms);
+        ws.prune_expired_notes(now_ms + NOTE_RETENTION_MS - 1);
+        assert_eq!(ws.notes.len(), 1);
+        assert_eq!(ws.notes[0].id, 2);
+        ws.prune_expired_notes(now_ms + NOTE_RETENTION_MS + 1);
+        assert!(ws.notes.is_empty());
     }
 }

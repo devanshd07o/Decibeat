@@ -3,7 +3,9 @@ import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  BarChartIcon,
+  MicIcon,
+  GlobeIcon,
+  LockIcon,
   BookOpenIcon,
   CheckIcon,
   CircleAlertIcon,
@@ -13,11 +15,14 @@ import {
   KeyboardIcon,
   ScissorsIcon,
   SettingsIcon,
-  ShuffleIcon,
+  MonitorIcon,
+  MessageIcon,
   UndoIcon,
   WandIcon,
 } from "./components/Icons";
 import { TitleBar } from "./components/TitleBar";
+import { GeminiSetupGate } from "./components/GeminiSetupGate";
+
 import { ViewStage } from "./components/ViewStage";
 import { Tooltip } from "./components/Tooltip";
 import wordmark from "./assets/decibeat-wordmark-1x.png";
@@ -33,17 +38,24 @@ import {
   formatError,
   LANGUAGE_OPTIONS,
 } from "./lib/format";
+import { ActionView } from "./views/ActionView";
+import { InfoView } from "./views/InfoView";
 import { ArchiveView } from "./views/ArchiveView";
+import { ControlView } from "./views/ControlView";
+import { ControlMonitorScene } from "./components/ControlMonitorScene";
+import { AccountDialog, AccountAvatar } from "./components/ControlAccount";
 import { DictionaryView } from "./views/DictionaryView";
 import { EngineView } from "./views/EngineView";
+import { NotesView } from "./views/NotesView";
 import { ShortcutsView } from "./views/ShortcutsView";
 import { SnippetsView } from "./views/SnippetsView";
 import { StudioView } from "./views/StudioView";
 import { StylesView } from "./views/StylesView";
-import { UpcomingView } from "./views/UpcomingView";
+import { MODE_IDS, MODES, modeTip } from "./lib/modes";
 import type {
   AppSettings,
   AppStyleProfile,
+  AuthStatus,
   BootstrapPayload,
   Capabilities,
   ConnectionTestResult,
@@ -53,44 +65,47 @@ import type {
   PersonalProfile,
   VaultStatus,
   ViewId,
+  VoiceMode,
   WorkspaceSnapshot,
 } from "./types";
 
-const PRIMARY_NAV: { id: ViewId; label: string; icon: typeof GridIcon }[] = [
+const MODE_ICONS = { dictate: MicIcon, action: WandIcon, computer_use: MonitorIcon, research: FileTextIcon };
+const NAV = [
   { id: "studio", label: "Desk", icon: GridIcon },
-  { id: "archive", label: "Captures", icon: ClockIcon },
-  { id: "dictionary", label: "Lexicon", icon: BookOpenIcon },
-  { id: "snippets", label: "Macros", icon: ScissorsIcon },
-  { id: "styles", label: "Tones", icon: WandIcon },
+  { id: "archive", label: "History", icon: ClockIcon },
+  { id: "dictionary", label: "Dictionary", icon: BookOpenIcon },
+  { id: "snippets", label: "Saved Phrases", icon: ScissorsIcon },
+  { id: "styles", label: "Writing Style", icon: MessageIcon },
   { id: "shortcuts", label: "Shortcuts", icon: KeyboardIcon },
-];
-
-const PLANNED_NAV: {
-  id: "insights" | "scratchpad" | "transforms";
-  label: string;
-  icon: typeof GridIcon;
-}[] = [
-  { id: "insights", label: "Pulse", icon: BarChartIcon },
-  { id: "scratchpad", label: "Drafts", icon: FileTextIcon },
-  { id: "transforms", label: "Rewrite", icon: ShuffleIcon },
-];
+] as const;
 
 const VALID_VIEWS = new Set<ViewId>([
-  "studio",
+  "studio", "action", "privacy", "terms", "website",
   "archive",
   "dictionary",
   "snippets",
   "styles",
+  "control",
   "shortcuts",
-  "insights",
   "scratchpad",
-  "transforms",
   "engine",
 ]);
 
 export default function App() {
   const [view, setView] = useState<ViewId>(() => (window as Window & {__decibeatView?: ViewId}).__decibeatView ?? "studio");
-  const [pinned, setPinned] = useState<boolean | null>(null);
+  const [pinned, setPinned] = useState<boolean>(() => !window.matchMedia("(max-width: 820px)").matches);
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 820px)");
+    let widePreference = false;
+    const resize = () => {
+      if (narrow.matches) {
+        widePreference = document.querySelector(".sidebar--open") !== null;
+        setPinned(false);
+      } else setPinned(widePreference);
+    };
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  }, []);
   const workspaceRef = useRef<HTMLElement>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const lastCaptureIdRef = useRef<number | null>(null);
@@ -106,11 +121,27 @@ export default function App() {
         {duration: 145, easing: "cubic-bezier(.2,.8,.25,1)"});
     }
   }, []);
+
   useEffect(() => {
-    if (pinned !== null) return;
-    const timer = setTimeout(toggleSidebar, 1000);
-    return () => clearTimeout(timer);
-  }, [pinned, toggleSidebar]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && pinned && window.matchMedia("(max-width: 820px)").matches) {
+        e.preventDefault();
+        setPinned(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pinned]);
+
+  const closeDrawerOnNarrow = useCallback(() => {
+    if (window.matchMedia("(max-width: 820px)").matches) {
+      setPinned(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    workspaceRef.current?.closest(".shell-scroll")?.scrollTo({top:0,behavior:"instant"});
+  }, [view]);
 
   const [assetsReady, setAssetsReady] = useState(false);
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -120,7 +151,24 @@ export default function App() {
   const [vault, setVault] = useState<VaultStatus | null>(null);
   const [capabilities, setCapabilities] = useState<Capabilities>(EMPTY_CAPABILITIES);
   const [pendingControl, setPendingControl] = useState<PendingControlPlan | null>(null);
+  const [auth, setAuth] = useState<AuthStatus>({
+    email: "",
+    signedIn: false,
+    displayName: "",
+  });
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [linksOpen, setLinksOpen] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const loginAttempt = useRef(0);
+  const previousView = useRef<ViewId>("studio");
+  useEffect(() => {
+    if (view !== "control") previousView.current = view;
+  }, [view]);
+
+  const [authError, setAuthError] = useState<string | null>(null);
   const [autostart, setAutostart] = useState(false);
+  const shownRef = useRef(false);
 
   const [geminiKeyDraft, setGeminiKeyDraft] = useState("");
   const [groqKeyDraft, setGroqKeyDraft] = useState("");
@@ -136,6 +184,7 @@ export default function App() {
 
   const [busy, setBusy] = useState<string | null>(null);
   const [uiError, setUiError] = useState<string | null>(null);
+  const [shortcutIssues, setShortcutIssues] = useState<string[]>([]);
   const [uiNotice, setUiNotice] = useState<string | null>(null);
   const [geminiTest, setGeminiTest] = useState<ConnectionTestResult | null>(null);
   const [groqTest, setGroqTest] = useState<ConnectionTestResult | null>(null);
@@ -160,15 +209,32 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    if (shownRef.current || (!((data && assetsReady) || uiError))) return;
+    shownRef.current = true;
+    const raf1 = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        void invoke("show_main_window").catch(() => {});
+      });
+    });
+    return () => window.cancelAnimationFrame(raf1);
+  }, [data, assetsReady, uiError]);
+
   const applyBootstrap = useCallback((payload: BootstrapPayload) => {
     lastCaptureIdRef.current = payload.workspace.history[0]?.id ?? null;
     lastSettingsRef.current = payload.settings;
     setData(payload);
+    setShortcutIssues(payload.hotkeyConflicts ?? []);
     setStatus(payload.status);
     setWorkspace(payload.workspace);
     setSettings(payload.settings);
     setVault(payload.vault);
     setCapabilities(payload.capabilities ?? EMPTY_CAPABILITIES);
+    if (payload.auth) {
+      setAuth(payload.auth);
+
+    }
+    setView(current => !payload.vault.gemini.configured ? "studio" : current);
     setAutostart(payload.autostartEnabled);
   }, []);
 
@@ -208,7 +274,8 @@ export default function App() {
     );
     const unlistenNavigate = listen<string>("decibeat://navigate", (event) => {
       if (active && VALID_VIEWS.has(event.payload as ViewId)) {
-        setView(event.payload as ViewId);
+        setView(event.payload === "studio" && lastSettingsRef.current
+          ? MODES[lastSettingsRef.current.activeMode].view : event.payload as ViewId);
       }
     });
     const unlistenSettings = listen<AppSettings>("decibeat://settings", (event) => {
@@ -217,12 +284,9 @@ export default function App() {
       lastSettingsRef.current = event.payload;
       setSettings(event.payload);
       if (prev && prev.activeMode !== event.payload.activeMode) {
-        const modeLabel =
-          event.payload.activeMode === "computer_use"
-            ? "Control"
-            : event.payload.activeMode === "action"
-              ? "Action"
-              : "Dictate";
+        const modeLabel = MODES[event.payload.activeMode].label;
+        setView(current => MODE_IDS.some(id => MODES[id].view === current)
+          ? MODES[event.payload.activeMode].view : current);
         flashNotice(`Mode: ${modeLabel}`);
       } else if (!prev || prev.languageMode !== event.payload.languageMode) {
         const label =
@@ -233,6 +297,12 @@ export default function App() {
     });
     const unlistenCapabilities = listen<Capabilities>("decibeat://capabilities", (event) => {
       if (active) setCapabilities(event.payload);
+    });
+    const unlistenAuth = listen<AuthStatus>("decibeat://auth", (event) => {
+      if (active) {
+        setAuth(event.payload);
+        if (!event.payload.signedIn) setAuthModalOpen(false);
+      }
     });
     const unlistenPendingControl = listen<PendingControlPlan | null>(
       "decibeat://control-pending",
@@ -248,6 +318,7 @@ export default function App() {
       void unlistenNavigate.then((fn) => fn());
       void unlistenSettings.then((fn) => fn());
       void unlistenCapabilities.then((fn) => fn());
+      void unlistenAuth.then((fn) => fn());
       void unlistenPendingControl.then((fn) => fn());
     };
   }, [applyBootstrap, flashNotice]);
@@ -268,7 +339,7 @@ export default function App() {
 
   const persistSettings = useCallback(
     async (patch: Partial<AppSettings>, notice?: string) => {
-      if (!settings) return;
+      if (!settings) return false;
       const next = { ...settings, ...patch };
       if (patch.primaryModel || patch.fallbackModel) setGeminiTest(null);
       if (patch.groqModel || patch.groqFallbackModel) setGroqTest(null);
@@ -279,9 +350,14 @@ export default function App() {
         lastSettingsRef.current = saved;
         setSettings(saved);
         if (notice) flashNotice(notice);
+        return true;
       } catch (err) {
         setUiError(formatError(err));
+        return false;
       } finally {
+        if (Object.keys(patch).some(field => field.toLowerCase().endsWith("hotkey"))) {
+          void invoke<string[]>("get_hotkey_conflicts").then(setShortcutIssues).catch(() => {});
+        }
         setBusy(null);
       }
     },
@@ -326,7 +402,9 @@ export default function App() {
       try {
         const updated = await invoke<VaultStatus>("clear_api_keys", { provider });
         setVault(updated);
-        flashNotice(`Removed saved ${provider === "groq" ? "Groq" : "Gemini"} keys.`);
+        flashNotice(updated[provider].source === "env"
+          ? `Saved key removed. Still using ${provider.toUpperCase()}_API_KEY.`
+          : `Removed saved ${provider === "groq" ? "Groq" : "Gemini"} keys.`);
       } catch (err) {
         setUiError(formatError(err));
       } finally {
@@ -380,11 +458,17 @@ export default function App() {
       const snapshot = await invoke<WorkspaceSnapshot>("delete_capture", { id });
       setWorkspace(snapshot);
       setExpandedRawId((current) => current === id ? null : current);
-      flashNotice("Dictation deleted.");
+      flashNotice("Entry deleted.");
     } catch (err) {
       setUiError(formatError(err));
     }
   }, [flashNotice]);
+
+  const historyProps = {
+    history: workspace.history, copiedId, expandedRawId,
+    onDelete: handleDeleteCapture, onCopy: handleCopy, onToggleDismiss: handleToggleDismiss,
+    onToggleRaw: (id: number) => setExpandedRawId(curr => curr === id ? null : id),
+  };
 
   const handleExport = useCallback(() => {
     const active = workspace.history.filter((h) => !h.dismissed);
@@ -406,8 +490,8 @@ export default function App() {
     a.href = url;
     a.download = "decibeat-archive.md";
     a.click();
-    URL.revokeObjectURL(url);
-    flashNotice(`Exported ${active.length} transcripts.`);
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    flashNotice(`Download requested for ${active.length} ${active.length === 1 ? 'entry' : 'entries'}.`);
   }, [workspace.history, flashNotice]);
 
   const handleAddDictWord = useCallback(async () => {
@@ -437,7 +521,7 @@ export default function App() {
       setWorkspace(snap);
       setSnipTrigger("");
       setSnipExpansion("");
-      flashNotice("Macro added.");
+      flashNotice("Phrase saved.");
     } catch (err) {
       setUiError(formatError(err));
     }
@@ -457,7 +541,7 @@ export default function App() {
       setStyleName("");
       setStyleKeywords("");
       setStyleInstruction("");
-      flashNotice("Tone added.");
+      flashNotice("Writing style added.");
     } catch (err) {
       setUiError(formatError(err));
     }
@@ -477,6 +561,23 @@ export default function App() {
       setUiError(formatError(err));
     }
   }, []);
+
+  const handleUpdateStyle = useCallback(async (st: AppStyleProfile) => {
+    setUiError(null);
+    try {
+      const snap = await invoke<WorkspaceSnapshot>("upsert_style", {
+        id: st.id,
+        name: st.name,
+        appKeywords: st.appKeywords,
+        instruction: st.instruction,
+        enabled: st.enabled,
+      });
+      setWorkspace(snap);
+      flashNotice("Writing style updated.");
+    } catch (err) {
+      setUiError(formatError(err));
+    }
+  }, [flashNotice]);
 
   const handleSaveProfile = useCallback(
     async (profile: PersonalProfile) => {
@@ -513,27 +614,156 @@ export default function App() {
 
   const phase = status?.phase ?? "idle";
   const activeError = uiError ?? status?.lastError ?? null;
-  const speechReady =
-    Boolean(vault?.gemini.configured) ||
-    (Boolean(settings?.groqEnabled) &&
-      Boolean(vault?.groq.configured) &&
-      Boolean(settings?.groqSttModel.trim()));
+  const geminiReady = Boolean(vault?.gemini.configured);
   const writer = settings?.writer;
-  const anyReady = writer
-    ? Boolean(vault?.[writer.provider]?.configured && (writer.useProviderAudio || speechReady))
-    : speechReady;
+  const anyReady = geminiReady && (!writer || !!vault?.[writer.provider]?.configured);
+
+  const switchingBlocked = !settings || busy === "settings" || phase === "recording" || phase === "refining";
+  const openAuth = () => setAuthModalOpen(true);
+  const cancelLogin = useCallback(() => {
+    loginAttempt.current++;
+    setAuthError(null);
+    setAuthBusy(false);
+    void invoke<AuthStatus>("auth_sign_out").then(setAuth).catch(err => setUiError(formatError(err)));
+  }, []);
+  const leaveControl = useCallback(() => {
+    if (authBusy) cancelLogin();
+    setAuthError(null);
+    setView(previousView.current);
+  }, [authBusy, cancelLogin]);
+  useEffect(() => {
+    if (view !== "control" && authBusy && !auth.signedIn) cancelLogin();
+    if (view !== "control") setAuthError(null);
+    if (view !== "control" || auth.signedIn) return;
+    const escape = (e: KeyboardEvent) => { if (!e.defaultPrevented && e.key === "Escape") leaveControl(); };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [view, authBusy, auth.signedIn, cancelLogin, leaveControl]);
+  const googleLogin = async () => {
+    if (authBusy) return;
+    const attempt = ++loginAttempt.current;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const result = await invoke<AuthStatus>("auth_sign_in");
+      if (attempt !== loginAttempt.current) return;
+      setAuth(result);
+      // Authentication unlocks Control. Only explicit mode selection changes the hotkey.
+    } catch (err) {
+      if (attempt === loginAttempt.current) setAuthError(formatError(err));
+    } finally {
+      if (attempt === loginAttempt.current) setAuthBusy(false);
+    }
+  };
+  const readyFor = (mode: VoiceMode) => ({
+    dictate: anyReady, action: capabilities.actionModeReady,
+    research: capabilities.noteAiReady, computer_use: capabilities.computerUseReady,
+  })[mode];
+  const selectMode = async (mode: VoiceMode) => {
+    if (!settings || (switchingBlocked && settings.activeMode !== mode)) return;
+    if (mode !== "dictate" && !readyFor(mode)) {
+      setView(MODES[mode].view);
+      return;
+    }
+    if (settings.activeMode === mode || await persistSettings({activeMode:mode})) setView(MODES[mode].view);
+  };
+  const toggleVoice = () => void invoke("toggle_dictation").catch(e => setUiError(formatError(e)));
+  const cancelVoice = () => void invoke("cancel_dictation").catch(e => setUiError(formatError(e)));
+  function voiceControls(mode: "action" | "computer_use" | "research") {
+    if (!settings) return null;
+    const ready = readyFor(mode);
+    const current = settings.activeMode === mode;
+    const recording = current && phase === "recording";
+    const [start, stop] = {
+      action: ["Speak request", "Generate"],
+      computer_use: ["Speak command", "Run command"],
+      research: ["Record note", "Stop & save"],
+    }[mode];
+    return <div className="mode-controls">
+      <div className="actions-inline">
+        {recording && <button className="btn" onClick={cancelVoice}>Cancel</button>}
+        <button className="btn btn--primary" disabled={switchingBlocked && !recording}
+          onClick={() => !ready ? setView("engine") : !current ? void selectMode(mode) : toggleVoice()}>
+          <MicIcon />{!ready ? "Set up voice" : !current ? "Use " + MODES[mode].label
+            : recording ? stop : phase === "refining" ? "Working…" : start}
+        </button>
+      </div>
+      <span className="meta-line">{recording ? "Listening · " + recordSeconds + "s"
+        : current && ready ? `${settings.hotkey} records ${MODES[mode].label} (works in background)` : `Active mode: ${MODES[settings.activeMode].label} · ${settings.hotkey}`}</span>
+    </div>;
+  }
+
+  const navItem = ({ id, label, icon: Icon }: typeof NAV[number]) => (
+    <button key={id} type="button" aria-label={label} data-tip={label}
+      className={view === id ? "side-btn side-btn--active" : "side-btn"}
+      aria-current={view === id ? "page" : undefined}
+      disabled={id === "studio" && switchingBlocked && settings?.activeMode !== "dictate"}
+      onClick={() => {
+        if (id === "studio") void selectMode("dictate");
+        else setView(id);
+        closeDrawerOnNarrow();
+      }}>
+      <span className="side-ico"><Icon /></span>
+      <span className="side-label-text">{label}</span>
+      {id === "studio" && settings?.activeMode === "dictate" && <span className="side-label-text mode-status">Dictate</span>}
+    </button>
+  );
+
+  const [enteredDesk, setEnteredDesk] = useState(false);
+  const showSetupGate = data && assetsReady && !geminiReady && !settings?.onboardingCompleted && !enteredDesk;
+  const enterDesk = (updated?: VaultStatus, message?: string) => {
+    setEnteredDesk(true);
+    setView("studio");
+    setUiError(null);
+    if (updated) setVault(updated);
+    if (message) flashNotice(message);
+    if (settings && (!settings.onboardingCompleted || settings.activeMode !== "dictate")) {
+      void persistSettings({ onboardingCompleted: true, activeMode: "dictate" });
+    }
+  };
+
+  if (showSetupGate) {
+    return (
+      <div className="window-root">
+        <TitleBar
+          sidebarOpen={false}
+          showSidebarToggle={false}
+          onToggleSidebar={toggleSidebar}
+          onError={(msg) => setUiError(msg)}
+        />
+        <GeminiSetupGate
+          hotkey={settings?.hotkey ?? "Ctrl+Alt+Space"}
+          onExplore={() => enterDesk()}
+          onComplete={enterDesk}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="window-root">
       <TitleBar
+        account={auth.signedIn ? (
+          <button type="button" className="tb-account" onClick={openAuth}
+            aria-label="Google account and sign out" title="Google account and sign out">
+            <AccountAvatar account={auth} />
+            <bdi>{auth.displayName || auth.email}</bdi>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+          </button>
+        ) : null}
         sidebarOpen={!!pinned}
         onToggleSidebar={toggleSidebar}
         onError={(msg) => setUiError(msg)}
       />
-      <div className={view === "studio" ? "shell-scroll shell-scroll--desk" : "shell-scroll"}>
+      {data && assetsReady && !geminiReady && view !== "privacy" && view !== "terms" &&
+        <GeminiSetupGate compact hotkey={settings?.hotkey ?? ""} onExplore={() => setView("privacy")} onComplete={enterDesk} />}
+      {data && !geminiReady && (view === "privacy" || view === "terms") &&
+        <button type="button" className="btn-link" onClick={() => setView("studio")}>← Back to Desk</button>}
+      <div inert={!!data && !geminiReady && view !== "privacy" && view !== "terms"} className={view === "studio" ? "shell-scroll shell-scroll--desk" : "shell-scroll"}>
       <div
         className={pinned ? "app-shell app-shell--open" : "app-shell"}
       >
+        <div className={pinned ? "drawer-backdrop drawer-backdrop--open" : "drawer-backdrop"} aria-hidden="true" onClick={() => setPinned(false)} />
         <aside
           className={pinned ? "sidebar sidebar--open" : "sidebar sidebar--collapsed"}
           aria-label="Workspace navigation"
@@ -555,45 +785,70 @@ export default function App() {
             />
           </div>
 
-          <nav className="side-nav" aria-label="Primary sections">
-            {PRIMARY_NAV.map(({ id, label, icon: Icon }) => (
-              <button
-                key={id}
-                type="button"
-                aria-label={label}
-                data-tip={label}
-                className={view === id ? "side-btn side-btn--active" : "side-btn"}
-                aria-current={view === id ? "page" : undefined}
-                onClick={() => setView(id)}
-              >
-                <span className="side-ico"><Icon /></span>
-                <span className="side-label-text">{label}</span>
-              </button>
-            ))}
+          <nav className="side-nav" aria-label="Workspace">
+            {NAV.slice(0, 2).map(navItem)}
           </nav>
-
           <div className="side-group">
-            <span className="side-label side-label-text">Lab</span>
-            <nav className="side-nav" aria-label="Planned features">
-              {PLANNED_NAV.map(({ id, label, icon: Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  aria-label={label}
-                  data-tip={label}
-                  aria-current={view === id ? "page" : undefined}
-                  className={
-                    view === id
-                      ? "side-btn side-btn--future side-btn--active"
-                      : "side-btn side-btn--future"
-                  }
-                  onClick={() => setView(id)}
-                >
-                  <span className="side-ico"><Icon /></span>
-                  <span className="side-label-text">{label}</span>
-                  <span className="future-dot" aria-hidden="true" />
-                </button>
-              ))}
+            <span aria-hidden="true" className="side-label side-label-text">Voice modes</span>
+            <nav className="side-nav side-modes" aria-label="Voice modes">
+              {MODE_IDS.filter(id => id !== "dictate").map((mode) => {
+                const { label } = MODES[mode];
+                const Icon = MODE_ICONS[mode];
+                const locked = mode === "computer_use" && !auth.signedIn;
+                const active = settings?.activeMode === mode && !locked;
+                return (
+                  <button key={mode} type="button" aria-current={view === MODES[mode].view ? "page" : undefined}
+                    aria-label={label}
+                    aria-description={locked ? "Sign in to unlock Control" : undefined}
+                    data-tip={modeTip(mode, settings, capabilities)}
+                    disabled={switchingBlocked && !active}
+                    className={view === MODES[mode].view ? "side-btn side-btn--active" : "side-btn"}
+                    onClick={() => { void selectMode(mode); closeDrawerOnNarrow(); }}>
+                    <span className="side-ico">{locked ? <LockIcon /> : <Icon />}</span>
+                    <span className="side-label-text">{label}</span>
+                    {(active || locked) && <span className="side-label-text mode-status">{locked ? "Locked" : "Active"}</span>}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+          <div className="side-group side-tools">
+            <button type="button" className="side-btn compact-tools" aria-expanded={toolsOpen}
+              onClick={() => setToolsOpen(!toolsOpen)}>
+              <GridIcon /> Tools {toolsOpen ? "−" : "+"}
+            </button>
+            <span aria-hidden="true" className="side-label side-label-text">Tools</span>
+            <nav className="side-nav" aria-label="Tools" data-expanded={toolsOpen}>{NAV.slice(2).map(navItem)}</nav>
+          </div>
+          <div className="side-group side-resources">
+            <span aria-hidden="true" className="side-label side-label-text">Help &amp; Site</span>
+            <nav className="side-nav" aria-label="Help and website">
+              <button className={view === "website" ? "side-btn side-btn--active" : "side-btn"}
+                aria-label="Help and reports" data-tip="Help and reports"
+                onClick={() => { setView("website"); closeDrawerOnNarrow(); }}>
+                <span className="side-ico"><GlobeIcon /></span>
+                <span className="side-label-text">Help &amp; reports</span>
+              </button>
+            </nav>
+            <nav className="side-nav" aria-label="Legal">
+              <button className="side-btn" type="button" aria-expanded={linksOpen} aria-label="Privacy & Terms"
+                data-tip="Privacy & Terms" onClick={e => {
+                  const nav = e.currentTarget.parentElement;
+                  if (!linksOpen) requestAnimationFrame(() => nav?.scrollIntoView({block:"nearest"}));
+                  setLinksOpen(!linksOpen);
+                }}>
+                <span className="side-ico"><FileTextIcon /></span>
+                <span className="side-label-text">Privacy &amp; Terms</span>
+                <span className="side-label-text mode-status">{linksOpen ? "−" : "+"}</span>
+              </button>
+              {linksOpen && ([
+                ["privacy", "Privacy Policy", FileTextIcon],
+                ["terms", "Terms of Service", FileTextIcon],
+              ] as const).map(([id, label, Icon]) =>
+                <button key={id} className={view === id ? "side-btn side-btn--active" : "side-btn"}
+                  aria-label={label} data-tip={label} onClick={() => { setView(id); closeDrawerOnNarrow(); }}>
+                  <span className="side-ico"><Icon /></span><span className="side-label-text">{label}</span>
+                </button>)}
             </nav>
           </div>
         </div>
@@ -602,14 +857,14 @@ export default function App() {
           <div className="side-rule" aria-hidden="true" />
           <button
             type="button"
-            aria-label="Preferences"
-            data-tip="Preferences"
+            aria-label="Settings"
+            data-tip="Settings"
             className={view === "engine" ? "side-btn side-btn--active" : "side-btn"}
             aria-current={view === "engine" ? "page" : undefined}
-            onClick={() => setView("engine")}
+            onClick={() => { setView("engine"); closeDrawerOnNarrow(); }}
           >
             <span className="side-ico"><SettingsIcon /></span>
-            <span className="side-label-text">Preferences</span>
+            <span className="side-label-text">Settings</span>
           </button>
         </div>
       </aside>
@@ -620,25 +875,38 @@ export default function App() {
             <div><i /><i /><i /><i /></div><div><i /><i /><i /></div>
           </div>
         ) : <ViewStage key={view} transition={settings?.transitionStyle}>
-        {data && !anyReady && view === "studio" && (
+        {data && geminiReady && !anyReady && view === "studio" && (
           <div className="callout callout--warn" role="status">
             <span className="callout-text">
               {writer && !vault?.[writer.provider]?.configured
                 ? "Connect your writing service or switch back to Automatic."
                 : vault?.groq.configured
                 ? "Turn on Groq and choose Whisper under Model choices, or connect Gemini."
-                : "Connect Gemini or Groq in Preferences to start dictating."}
+                : "Connect Gemini or Groq in Settings to start dictating."}
             </span>
             <button
               type="button"
               className="btn btn--primary"
               onClick={() => setView("engine")}
             >
-              Open Preferences
+              Open Settings
+            </button>
+            <button
+              type="button"
+              className="btn-link"
+              onClick={() => setView("privacy")}
+            >
+              Privacy summary
             </button>
           </div>
         )}
 
+        {shortcutIssues.length > 0 && (
+          <div className="callout callout--error" role="alert">
+            <span className="callout-text">Windows couldn’t register {shortcutIssues.join(", ")}. Choose another shortcut or use the mic button.</span>
+            {view !== "shortcuts" && <button type="button" className="btn-link" onClick={() => setView("shortcuts")}>Change shortcuts</button>}
+          </div>
+        )}
         {activeError && (
           <div className="callout callout--error" role="alert">
             <span className="callout-text">
@@ -680,7 +948,6 @@ export default function App() {
           <StudioView
             phase={phase}
             anyReady={anyReady}
-            capabilities={capabilities}
             recordSeconds={recordSeconds}
             status={status}
             settings={settings}
@@ -689,14 +956,13 @@ export default function App() {
             busy={busy}
             copiedId={copiedId}
             expandedRawId={expandedRawId}
-            onToggleDictation={() =>
-              void invoke("toggle_dictation").catch((e) => setUiError(formatError(e)))
-            }
-            onCancelDictation={() => void invoke("cancel_dictation")}
+            onToggleDictation={toggleVoice}
+            onCancelDictation={cancelVoice}
             onPersistSettings={(patch, notice) => void persistSettings(patch, notice)}
             onOpenView={setView}
             onSearchJump={setArchiveSearch}
             onToggleStyle={(st) => void handleToggleStyle(st)}
+            onSaveProfile={handleSaveProfile}
             onCopy={(entry) => void handleCopy(entry)}
             onToggleRaw={(id) =>
               setExpandedRawId((curr) => (curr === id ? null : id))
@@ -707,20 +973,12 @@ export default function App() {
 
         {view === "archive" && (
           <ArchiveView
-            history={workspace.history}
+            {...historyProps}
             search={archiveSearch}
             lang={archiveLang}
-            copiedId={copiedId}
-            expandedRawId={expandedRawId}
             onSearchChange={setArchiveSearch}
             onLangChange={setArchiveLang}
             onExport={handleExport}
-            onDelete={handleDeleteCapture}
-            onCopy={(entry) => void handleCopy(entry)}
-            onToggleRaw={(id) =>
-              setExpandedRawId((curr) => (curr === id ? null : id))
-            }
-            onToggleDismiss={(entry) => void handleToggleDismiss(entry)}
           />
         )}
 
@@ -768,6 +1026,7 @@ export default function App() {
             onInstructionChange={setStyleInstruction}
             onAdd={() => void handleAddStyle()}
             onToggle={(st) => void handleToggleStyle(st)}
+            onUpdate={handleUpdateStyle}
             onDelete={(id) =>
               void invoke<WorkspaceSnapshot>("delete_style", { id })
                 .then(setWorkspace)
@@ -776,26 +1035,168 @@ export default function App() {
           />
         )}
 
+        {(view === "website" || view === "privacy" || view === "terms") && (
+          <InfoView
+            page={view}
+            version={data?.version ?? "0.5.8"}
+            settings={settings}
+            vault={vault}
+            onOpenPage={setView}
+          />
+        )}
+
+        {view === "action" && settings && (
+          <ActionView settings={settings} busy={busy} voice={voiceControls("action")}
+            historyProps={historyProps}
+            profile={workspace.profile ?? EMPTY_PROFILE} onSaveProfile={handleSaveProfile}
+            onPersistSettings={persistSettings} />
+        )}
+
+        {view === "control" && !auth.signedIn && (
+          <section className="control-entry" aria-labelledby="control-title">
+            <button type="button" className="control-back" onClick={leaveControl}>← Back</button>
+            <div className="control-intro">
+              <span className="control-label"><LockIcon /> Computer Control</span>
+              <h1 id="control-title">Control your PC <em>by voice.</em></h1>
+              <p>Open apps, find files and switch windows. Sign in with Google to unlock Control until you quit Decibeat.</p>
+              <div className="control-example">
+                <MicIcon /><span>Try saying <strong>“Open Calculator”</strong></span>
+              </div>
+              <button type="button" className="google-access" disabled={authBusy} onClick={googleLogin}>
+                <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                  <path fill="#4285F4" d="M23 12.3c0-.8-.07-1.56-.2-2.3H12v4.4h6.15a5.3 5.3 0 0 1-2.28 3.47v2.87h3.7C21.74 18.73 23 15.8 23 12.3Z"/>
+                  <path fill="#34A853" d="M12 23.5c3.1 0 5.7-1.03 7.57-2.76l-3.7-2.87A6.96 6.96 0 0 1 5.5 14.2H1.67v2.94A11.44 11.44 0 0 0 12 23.5Z"/>
+                  <path fill="#FBBC05" d="M5.5 14.2a6.97 6.97 0 0 1 0-4.4V6.86H1.67a11.55 11.55 0 0 0 0 10.28Z"/>
+                  <path fill="#EA4335" d="M12 5.06a6.3 6.3 0 0 1 4.46 1.75l3.31-3.3A11.4 11.4 0 0 0 1.67 6.86L5.5 9.8A6.91 6.91 0 0 1 12 5.06Z"/>
+                </svg>
+                {authBusy ? "Waiting for Google…" : "Continue with Google"}
+              </button>
+              {authBusy && (
+                <div role="status" className="control-wait">
+                  <span className="control-wait-dot" aria-hidden="true" />
+                  <div className="control-wait-copy">
+                    <strong>Continue in your browser.</strong>
+                    <span>Decibeat will switch back automatically when Google confirms. Didn’t switch? Return to this window after approving.</span>
+                  </div>
+                  <button type="button" className="control-wait-cancel" onClick={cancelLogin}>Cancel</button>
+                </div>
+              )}
+              {authError && (
+                <div className="control-err" role="alert">
+                  <CircleAlertIcon />
+                  <span>{authError}</span>
+                </div>
+              )}
+              <div className="control-disclosure">
+                Google shares your name and verified email. No inbox access.
+                Control sends commands and relevant app, window or file details to your AI provider.{" "}
+                <button type="button" onClick={() => setView("privacy")}>Privacy policy</button>
+              </div>
+            </div>
+            <div className="control-illustration" aria-hidden="true">
+              <ControlMonitorScene waiting={authBusy} />
+            </div>
+          </section>
+        )}
+        {view === "control" && auth.signedIn && (
+          <ControlView
+            customApps={workspace.customApps ?? []}
+            controlLog={workspace.controlLog ?? []}
+            voice={voiceControls("computer_use")}
+            account={auth}
+            onAccount={openAuth}
+            busy={busy === "control"}
+            onAddApp={async (name, alias, target, category) => {
+              setBusy("control");
+              setUiError(null);
+              try {
+                setWorkspace(await invoke<WorkspaceSnapshot>("add_custom_app", {name,alias,target,category}));
+                flashNotice("Saved. Say “Open " + (alias || name) + "”.");
+                return true;
+              } catch (e) {
+                setUiError(formatError(e));
+                return false;
+              } finally { setBusy(null); }
+            }}
+            onDeleteApp={(id) =>
+              void invoke<WorkspaceSnapshot>("delete_custom_app", { id })
+                .then(setWorkspace)
+                .catch((e) => setUiError(formatError(e)))
+            }
+            onLaunchApp={(id) =>
+              void invoke<string>("launch_custom_app", { id })
+                .then((msg) => flashNotice(msg))
+                .catch((e) => setUiError(formatError(e)))
+            }
+          />
+        )}
+
+        {view === "scratchpad" && (
+          <NotesView
+            notes={workspace.notes ?? []}
+            voice={voiceControls("research")}
+            busy={!settings || busy === "notes" || busy === "settings"}
+            enhanceNotes={!!settings?.notesEnhance}
+            onToggleEnhance={(next) =>
+              void persistSettings(
+                { notesEnhance: next },
+                next
+                  ? "Quick Notes will save enhanced notes."
+                  : "Quick Notes will save your exact words.",
+              )
+            }
+            onSaveNote={async (id, title, body, tags, pinned) => {
+              setBusy("notes");
+              setUiError(null);
+              try {
+                const snap = await invoke<WorkspaceSnapshot>("upsert_note", { id, title, body, tags, pinned });
+                setWorkspace(snap);
+                flashNotice(id ? "Note updated." : "Note saved.");
+                return true;
+              } catch (e) {
+                setUiError(formatError(e));
+                return false;
+              } finally {
+                setBusy(null);
+              }
+            }}
+            onTogglePin={(id) =>
+              void invoke<WorkspaceSnapshot>("toggle_note_pin", { id })
+                .then(setWorkspace)
+                .catch((e) => setUiError(formatError(e)))
+            }
+            onDeleteNote={(id) =>
+              void invoke<WorkspaceSnapshot>("delete_note", { id })
+                .then(setWorkspace)
+                .catch((e) => setUiError(formatError(e)))
+            }
+            onCopy={(text) =>
+              void navigator.clipboard
+                ?.writeText(text)
+                .then(() => flashNotice("Copied note."))
+                .catch(() => {})
+            }
+          />
+        )}
+
         {view === "shortcuts" && settings && (
           <ShortcutsView
             settings={settings}
-            capabilities={capabilities}
             availableHotkeys={data?.availableHotkeys ?? []}
             busy={busy === "settings"}
             onPersistSettings={(patch, notice) => void persistSettings(patch, notice)}
           />
         )}
 
-        {(view === "insights" || view === "scratchpad" || view === "transforms") && (
-          <UpcomingView view={view} onBack={setView} />
-        )}
-
         {view === "engine" && settings && (
           <EngineView
             data={data}
-            onVaultChange={setVault}
+            onVaultChange={(next) => {
+              setVault(next);
+              setGeminiTest(null);
+              setGroqTest(null);
+            }}
             settings={settings}
-            profile={workspace.profile ?? EMPTY_PROFILE}
             vault={vault}
             autostart={autostart}
             groqKeyDraft={groqKeyDraft}
@@ -806,7 +1207,6 @@ export default function App() {
             onGroqKeyChange={setGroqKeyDraft}
             onGeminiKeyChange={setGeminiKeyDraft}
             onPersistSettings={(patch, notice) => void persistSettings(patch, notice)}
-            onSaveProfile={(profile) => void handleSaveProfile(profile)}
             onSaveKeys={(provider, raw) => void handleSaveKeys(provider, raw)}
             onClearKeys={(provider) => void handleClearKeys(provider)}
             onTest={(provider) => void handleTest(provider)}
@@ -815,7 +1215,7 @@ export default function App() {
               void invoke<WorkspaceSnapshot>("clear_history", { dismissedOnly: true })
                 .then((snap) => {
                   setWorkspace(snap);
-                  flashNotice("Deleted dismissed captures.");
+                  flashNotice("Removed hidden entries.");
                 })
                 .catch((e) => setUiError(formatError(e)))
             }
@@ -823,7 +1223,7 @@ export default function App() {
               void invoke<WorkspaceSnapshot>("clear_history", { dismissedOnly: false })
                 .then((snap) => {
                   setWorkspace(snap);
-                  flashNotice("Deleted all captures.");
+                  flashNotice("History cleared.");
                 })
                 .catch((e) => setUiError(formatError(e)))
             }
@@ -838,6 +1238,20 @@ export default function App() {
       </div>
       </div>
       <Tooltip key={view} />
+      {authModalOpen && auth.signedIn && (
+        <AccountDialog account={auth} onClose={() => setAuthModalOpen(false)} onSignOut={async () => {
+          loginAttempt.current++;
+          const result = await invoke<AuthStatus>("auth_sign_out");
+          if (result.signedIn) throw new Error("Control is still signed in.");
+          setAuth(result);
+          setAuthModalOpen(false);
+          setPendingControl(null);
+          setAuthBusy(false);
+          setAuthError(null);
+          if (view === "control") workspaceRef.current?.closest(".shell-scroll")?.scrollTo(0, 0);
+          flashNotice("Signed out. Control is locked.");
+        }} />
+      )}
       {pendingControl && (
         <div className="confirm-backdrop" role="presentation">
           <div

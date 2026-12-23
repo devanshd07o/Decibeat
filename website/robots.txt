@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://devanshd07o.github.io/Decibeat/sitemap.xml

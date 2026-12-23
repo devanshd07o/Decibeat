@@ -72,29 +72,38 @@ pub(super) fn aura_for(pet_id: Option<usize>, dark_bg: bool) -> AuraPalette {
         secondary,
         rim_tint,
     } = accent_pair(pet_id, dark_bg);
+    // Tint the whole control with the companion's coat, keeping dark ink on
+    // light desktops and pale ink on dark desktops.
+    let coat = rgb(match pet_id {
+        Some(0) => 0xffb76a,
+        Some(1) => 0x59d9b8,
+        Some(2) => 0xff8742,
+        Some(3) => 0x539fee,
+        Some(4) => 0xb784f2,
+        _ => 0x49c5c3,
+    });
+    let (r, g, b) = coat;
     if dark_bg {
         AuraPalette {
             primary,
             secondary,
             rim_tint,
-            // Crisp smoked mineral glass — stays sleek & minimal without cloudy haze.
-            body: (0.04, 0.08, 0.10, 0.80),
-            border: (1.0, 1.0, 1.0, 0.30),
-            shadow: (0.0, 0.0, 0.0, 0.36),
-            sheen_alpha: 0.24,
-            ink: (0.88, 0.94, 0.96),
+            body: (0.035 + r * 0.24, 0.055 + g * 0.24, 0.08 + b * 0.24, 0.98),
+            border: (r, g, b, 0.85),
+            shadow: (0.0, 0.0, 0.0, 0.55),
+            sheen_alpha: 0.16,
+            ink: (0.97, 0.99, 1.0),
         }
     } else {
         AuraPalette {
             primary,
             secondary,
             rim_tint,
-            // Crisp optical-clear pearl capsule with firm mineral border for light chrome/docs.
-            body: (0.98, 0.99, 1.0, 0.88),
-            border: (0.06, 0.14, 0.16, 0.22),
-            shadow: (0.04, 0.12, 0.14, 0.18),
-            sheen_alpha: 0.42,
-            ink: (0.11, 0.21, 0.23),
+            body: (0.48 + r * 0.52, 0.48 + g * 0.52, 0.48 + b * 0.52, 0.98),
+            border: (secondary.0, secondary.1, secondary.2, 0.82),
+            shadow: (0.04, 0.10, 0.18, 0.42),
+            sheen_alpha: 0.44,
+            ink: (0.045, 0.09, 0.16),
         }
     }
 }
