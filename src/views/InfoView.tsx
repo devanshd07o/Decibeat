@@ -81,6 +81,7 @@ const PRIVACY_SECTIONS: DocSection[] = [
     id: "google-signin",
     title: "Google sign-in and Control",
     paragraphs: [
+      "Control can use AI Action to write and revise drafts. It keeps up to four recent command summaries and four drafts in session memory for 10 minutes each. Follow-ups can share relevant prior content with your configured AI provider. Clear this memory in Control, sign out or quit. Clearing it does not undo edits or remove copies from other apps.",
       "Dictate, AI Action, and Quick Notes require no sign-in. Only Computer Control requires Google sign-in over OAuth 2.0 loopback PKCE (openid, email, profile). Sign-in never requests Gmail, Drive, or contact access.",
       "The access token is used solely to fetch your profile and is never saved to disk. Your display name and verified email stay in memory until you lock Control or quit. Control may send spoken commands, app names, window titles, and relevant file details to your AI provider to plan actions.",
     ],

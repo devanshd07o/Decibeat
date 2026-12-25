@@ -1,5 +1,6 @@
 //! Central dictation lifecycle & workspace coordinator shared by IPC, hotkey, tray, and Beat Orb.
 
+use crate::computer_use::writing::{self, Destination, Mode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -186,6 +187,20 @@ fn finish_action_delivery(
     }
 }
 
+fn finish_dictate_delivery(
+    result: Result<win32_ops::PasteOutcome, ()>,
+    copy: impl FnOnce() -> bool,
+) -> (bool, bool, bool) {
+    match result {
+        Ok(win32_ops::PasteOutcome::Confirmed) => (true, false, false),
+        Ok(win32_ops::PasteOutcome::CopiedWithoutPaste) => (false, true, false),
+        Ok(win32_ops::PasteOutcome::AvailableOnClipboard) => (false, true, true),
+        // Never overwrite a newer user clipboard copy when paste outcome is uncertain.
+        Ok(win32_ops::PasteOutcome::Unverified) => (false, false, true),
+        Err(()) => (false, copy(), false),
+    }
+}
+
 const MAX_ACTION_MEMORY_TURNS: usize = 4;
 const ACTION_MEMORY_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -199,6 +214,7 @@ pub struct AppState {
     active: Mutex<Option<ActiveSession>>,
     last_failed_audio: Mutex<Option<FailedAudio>>,
     pending_control: Mutex<Option<crate::computer_use::PendingControlPlan>>,
+    pub(crate) control_memory: Mutex<writing::Memory>,
     action_memory: Mutex<Vec<(providers::ActionTurn, Instant)>>,
     phase: Mutex<DictationPhase>,
     last_error: Mutex<Option<String>>,
@@ -252,6 +268,7 @@ impl AppState {
             active: Mutex::new(None),
             last_failed_audio: Mutex::new(None),
             pending_control: Mutex::new(None),
+            control_memory: Mutex::default(),
             action_memory: Mutex::new(Vec::new()),
             phase: Mutex::new(DictationPhase::Idle),
             last_error: Mutex::new(None),
@@ -614,6 +631,9 @@ impl AppState {
 
     pub fn clear_history(&self, dismissed_only: bool) -> Result<WorkspaceSnapshot, String> {
         if !dismissed_only {
+            if let Ok(mut memory) = self.control_memory.lock() {
+                *memory = Default::default();
+            }
             if let Ok(mut guard) = self.action_memory.lock() {
                 guard.clear();
             }
@@ -1061,7 +1081,8 @@ pub fn stop_and_process(app: AppHandle) {
     let cfg = state.get_settings();
     let client = state.http_client.clone();
     let is_action = session.mode == VoiceMode::Action && !session.raw_only;
-    let clipboard_sequence = if is_action {
+    let control = session.mode == VoiceMode::ComputerUse && !session.raw_only;
+    let clipboard_sequence = if is_action || control {
         win32_ops::clipboard_sequence()
     } else {
         None
@@ -1069,7 +1090,11 @@ pub fn stop_and_process(app: AppHandle) {
     // AI Action binds to the live verified editor at stop, not a stale start
     // window. Missing/unknown cursor is copy-only. Other modes retain their
     // previous behavior.
-    let target_window = if is_action {
+    let target_window = if control {
+        win32_ops::capture_action_destination().or_else(|| {
+            win32_ops::capture_foreground_window().filter(|w| win32_ops::is_external_window(w.hwnd))
+        })
+    } else if is_action {
         if cfg.auto_paste {
             win32_ops::capture_action_destination()
         } else {
@@ -1173,7 +1198,7 @@ pub fn retry_last_dictation(app: AppHandle) {
 
     // Explicit retry may occur minutes later. Do not insert a generated result
     // into an editor/selection captured during the earlier failed attempt.
-    if payload.mode == VoiceMode::Action && !payload.raw_only {
+    if matches!(payload.mode, VoiceMode::Action | VoiceMode::ComputerUse) && !payload.raw_only {
         payload.target_window = None;
         payload.clipboard_sequence = win32_ops::clipboard_sequence();
     }
@@ -1214,6 +1239,220 @@ pub fn discard_failed_audio(app: &AppHandle) {
     state.set_phase(DictationPhase::Idle, None);
     overlay::set_mode(OverlayMode::Idle);
     emit_status(app);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn control_write(
+    state: &AppState,
+    session: u64,
+    task: writing::Writing,
+    accepting_edit: bool,
+    command: &str,
+    routing_command: &str,
+    allow_suggestion: bool,
+    target: Option<TargetWindow>,
+    client: &reqwest::Client,
+    cfg: &AppSettings,
+    payload: &FailedAudio,
+    sequence: Option<u32>,
+    gemini: &[String],
+    groq: &[String],
+    profile: &PersonalProfile,
+    snippets: &[SnippetRule],
+) -> Result<(String, String, bool), String> {
+    let (memory, last_target) = {
+        let mut guard = state
+            .control_memory
+            .lock()
+            .map_err(|_| "Control memory unavailable.")?;
+        let mem = guard.current(session);
+        (
+            mem.drafts.iter().map(|d| d.0.clone()).collect::<Vec<_>>(),
+            mem.drafts.last().and_then(|d| d.1.clone()),
+        )
+    };
+    let related = providers::related_turns(command, &memory);
+    if accepting_edit
+        && (related.len() != 1
+            || !cfg.auto_paste
+            || !matches!((&target,&last_target,related.last()), (Some(field),Some(prev),Some(draft)) if win32_ops::can_revise(prev,field,&draft.reply)))
+    {
+        return Err("Draft changed. Focus the original field and ask for the edit again.".into());
+    }
+    if task.mode != Mode::Dictate
+        && providers::two_turn_reference(&storage::policy_words(command)).is_some()
+        && (memory.len() < 2 || memory.iter().rev().take(2).any(|d| d.was_clarification))
+    {
+        return Err("I need two recent drafts. Please repeat the missing one.".into());
+    }
+    let mut question = false;
+    let reply = match task.mode {
+        Mode::Dictate => task.text,
+        Mode::Previous => {
+            let Some(previous) = memory.last().filter(|m| !m.was_clarification) else {
+                return Err("No recent draft. What should I write?".into());
+            };
+            if related.len() > 1 || !writing::reuse_requested(command) {
+                return Err("Did you mean the last draft?".into());
+            }
+            related.last().unwrap_or(previous).reply.clone()
+        }
+        Mode::AiAction => {
+            overlay::show_toast("Writing…");
+            let tx = providers::run_ai_action(
+                client,
+                providers::ActionInput::Control(command),
+                gemini,
+                groq,
+                cfg.groq_enabled,
+                &cfg.primary_model,
+                &cfg.fallback_model,
+                &cfg.groq_model,
+                &cfg.groq_fallback_model,
+                &cfg.groq_stt_model,
+                cfg.writer.as_ref(),
+                &cfg.language_mode,
+                &cfg.preferred_coding_lang,
+                None,
+                &cfg.dictionary,
+                payload.style_instruction.as_deref(),
+                profile,
+                snippets,
+                &memory,
+            )
+            .await?;
+            question = tx.needs_clarification;
+            tx.refined_text
+        }
+    };
+    if reply.trim().is_empty() || reply.contains('\0') || reply.chars().count() > 8000 {
+        return Err("Please request a shorter draft.".into());
+    }
+    if crate::auth::control_session() != Some(session) {
+        return Err("Control session ended.".into());
+    }
+    let cursor = task.destination == Destination::Cursor && cfg.auto_paste;
+    let target = target.filter(|f| {
+        writing::compatible_target(command, &f.title)
+            && writing::compatible_target(routing_command, &f.title)
+    });
+    let route = action_delivery_route(question, cursor, target.is_some());
+    let mut label = String::from("Quick question");
+    let mut remembered = None;
+    let mut edit = None;
+    if !question {
+        let old = if task.mode == Mode::AiAction && !related.is_empty() {
+            memory
+                .last()
+                .filter(|d| !d.was_clarification)
+                .map(|d| d.reply.clone())
+        } else {
+            None
+        };
+        let content = reply.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let valid = || crate::auth::control_session() == Some(session);
+            if !valid() {
+                return ("Control session ended".into(), None);
+            }
+            let mut destination = target;
+            if task.mode == Mode::Previous
+                && task.send
+                && destination
+                    .as_ref()
+                    .is_some_and(|w| !win32_ops::draft_matches(w, &content))
+            {
+                destination = None;
+            }
+            let mut already_present = false;
+            if route == ActionDeliveryRoute::Insert {
+                if let Some(field) = destination.as_ref() {
+                    if task.mode == Mode::Previous && win32_ops::draft_matches(field, &content) {
+                        already_present = true;
+                    } else if let Some(old) = old {
+                        destination = last_target
+                            .as_ref()
+                            .and_then(|prev| win32_ops::select_previous(prev, field, &old));
+                    }
+                }
+            }
+            if !valid() {
+                return ("Control session ended".into(), None);
+            }
+            let attempt = if already_present {
+                Some(ActionInsertOutcome::Pasted(
+                    win32_ops::PasteOutcome::Confirmed,
+                ))
+            } else if route == ActionDeliveryRoute::Insert {
+                Some(
+                    match win32_ops::inject_action_text(&content, destination.as_ref(), sequence) {
+                        Ok(outcome) => ActionInsertOutcome::Pasted(outcome),
+                        Err(_) => ActionInsertOutcome::RejectedBeforeInsert,
+                    },
+                )
+            } else {
+                None
+            };
+            let (inserted, copied, uncertain) = finish_action_delivery(route, attempt, || {
+                valid() && win32_ops::copy_text_if_unchanged(&content, sequence).is_ok()
+            });
+            if inserted {
+                if let Some(field) = destination.as_ref() {
+                    if task.send && valid() {
+                        let status = win32_ops::review_enter(field, &content, session);
+                        return (status.to_string(), None);
+                    }
+                }
+                if destination
+                    .as_ref()
+                    .is_some_and(|field| !win32_ops::draft_matches(field, &content))
+                {
+                    return ("Inserted".into(), None);
+                }
+                return ("Inserted".into(), destination);
+            }
+            let status = match (copied, uncertain) {
+                (true, true) => "Check field · Copied",
+                (true, false) if task.send => "Copied · Not sent",
+                (true, false) => "Copied",
+                (false, _) => "Check field · Draft in Control",
+            };
+            (status.to_string(), None)
+        })
+        .await
+        .map_err(|_| "Check the field before trying again.")?;
+        (label, remembered) = result;
+        if allow_suggestion
+            && !accepting_edit
+            && task.mode == Mode::AiAction
+            && !task.send
+            && remembered.is_some()
+        {
+            edit = writing::suggestion(command, &reply, related, task.highlight.as_str());
+            if let Some(next) = &edit {
+                label = format!("Inserted · {}", next.question);
+            }
+        }
+    }
+    if let Ok(mut guard) = state.control_memory.lock() {
+        if crate::auth::control_session() == Some(session) {
+            let mem = guard.current(session);
+            // Copying or sending an older draft must not displace recent revisions.
+            if task.mode == Mode::Previous && remembered.is_none() {
+                return Ok((label, reply, !question));
+            }
+            mem.push(
+                providers::ActionTurn {
+                    request: clip_chars(command, 600),
+                    reply: reply.clone(),
+                    was_clarification: question,
+                },
+                remembered,
+                edit,
+            );
+        }
+    }
+    Ok((label, reply, !question))
 }
 
 async fn process_audio_payload(
@@ -1380,6 +1619,25 @@ async fn process_audio_payload(
             emit_status(&app);
             return;
         }
+        let control_state = app.state::<AppState>();
+        let accepted = control_state
+            .control_memory
+            .lock()
+            .ok()
+            .and_then(|mut m| m.current(control_session).take_suggestion(&cmd_text));
+        if accepted.is_none() && (writing::affirmative(&cmd_text) || writing::decline(&cmd_text)) {
+            control_state.set_phase(DictationPhase::Idle, None);
+            overlay::set_mode(OverlayMode::Idle);
+            if writing::decline(&cmd_text) {
+                overlay::show_toast("No changes");
+            } else {
+                overlay::show_ai_reply("No pending edit", "Say what you’d like to change.");
+            }
+            emit_status(&app);
+            return;
+        }
+        let accepting_edit = accepted.is_some();
+        let cmd_text = accepted.unwrap_or(cmd_text);
         let roots_summary = crate::computer_use::files::available_roots_summary();
         let started_at = std::time::Instant::now();
         let budget = std::time::Duration::from_secs(45);
@@ -1387,6 +1645,29 @@ async fn process_audio_payload(
         let max_total_steps = crate::computer_use::schema::MAX_TOTAL_AGENT_STEPS;
         let mut exec_ctx = crate::computer_use::executor::ExecutionContext::default();
         let mut obs_history: Vec<String> = Vec::new();
+        let stages = if accepting_edit {
+            vec![cmd_text.clone()]
+        } else {
+            writing::split_commands(&cmd_text)
+        };
+        let mut stage_index = 0usize;
+        let mut stage_turn = 0usize;
+        let mut stage_start_count = 0usize;
+        let mut follow_up = control_state
+            .control_memory
+            .lock()
+            .ok()
+            .and_then(|mut m| {
+                m.current(control_session)
+                    .follow_up(&stages[0], accepting_edit)
+            })
+            .or_else(|| writing::literal_stage(&stages[0]));
+        let mut last_app = None;
+        let mut draft_display = None;
+        let mut write_blocked = false;
+        let mut sequenced_target = payload.target_window.clone();
+        let mut sequence = payload.clipboard_sequence;
+        let mut scope_offset = 0;
         let mut total_executed = 0usize;
         let mut last_summary = String::from("Control task");
         let mut last_err_sig: Option<String> = None;
@@ -1396,12 +1677,42 @@ async fn process_audio_payload(
         let mut save_retry_on_err = false;
         let mut is_ask_user = false;
 
+        macro_rules! next_stage {
+            () => {{
+                stage_index += 1;
+                stage_turn = 0;
+                stage_start_count = total_executed;
+                scope_offset = 0;
+                obs_history.clear();
+                last_err_sig = None;
+                follow_up = control_state
+                    .control_memory
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| {
+                        m.current(control_session)
+                            .follow_up(&stages[stage_index], false)
+                    })
+                    .or_else(|| writing::literal_stage(&stages[stage_index]));
+                final_outcome = Ok(crate::computer_use::ControlOutcome {
+                    summary: "Sequence paused".into(),
+                    executed_steps: total_executed,
+                    pending: None,
+                    message: "Completed earlier steps. Remaining steps not verified.".into(),
+                });
+                overlay::show_toast(&format!("Step {}/{}", stage_index + 1, stages.len()));
+                continue;
+            }};
+        }
         for turn in 1..=max_turns {
+            stage_turn += 1;
+            let stage_cmd = &stages[stage_index];
+            let has_next_stage = stage_index + 1 < stages.len();
             if crate::auth::control_session() != Some(control_session) {
                 break;
             }
             // A complete saved name can be resolved locally, even beyond the planner's app limit.
-            if turn == 1 {
+            if turn == 1 && stages.len() == 1 && follow_up.is_none() && !accepting_edit {
                 let state = app.state::<AppState>();
                 let shortcut = state
                     .workspace
@@ -1431,27 +1742,51 @@ async fn process_audio_payload(
             }
             let open_wins = crate::computer_use::executor::list_open_window_titles();
             let obs_text = (!obs_history.is_empty()).then(|| obs_history.join("\n"));
-            let turn_res = crate::computer_use::planner::plan_agent_turn(
-                &client,
-                &cmd_text,
-                active_title.as_deref(),
-                &open_wins,
-                &roots_summary,
-                turn,
-                max_turns,
-                obs_text.as_deref(),
-                &gemini_keys,
-                &groq_keys,
-                cfg.groq_enabled,
-                &cfg.primary_model,
-                &cfg.fallback_model,
-                &cfg.groq_model,
-                &cfg.groq_fallback_model,
-                cfg.writer.as_ref(),
-            )
-            .await;
-
-            let (agent_turn, _model) = match turn_res {
+            let hint = control_state
+                .control_memory
+                .lock()
+                .map(|mut m| m.current(control_session).context(stage_cmd))
+                .unwrap_or_default();
+            let roots_with_context = format!("{roots_summary}\n{hint}");
+            let turn_res = if let Some(task) = follow_up.take() {
+                use crate::computer_use::schema::{AgentStatus, AgentTurn};
+                Ok((
+                    AgentTurn {
+                        status: AgentStatus::Done,
+                        summary: "Revise draft".into(),
+                        message: String::new(),
+                        steps: vec![],
+                        writing: Some(task),
+                    },
+                    String::new(),
+                ))
+            } else if accepting_edit {
+                Err("This suggestion has expired. Please request the edit again.".into())
+            } else {
+                crate::computer_use::planner::plan_agent_turn(
+                    &client,
+                    stage_cmd,
+                    sequenced_target
+                        .as_ref()
+                        .map(|w| w.title.as_str())
+                        .or(active_title.as_deref()),
+                    &open_wins,
+                    &roots_with_context,
+                    stage_turn,
+                    max_turns,
+                    obs_text.as_deref(),
+                    &gemini_keys,
+                    &groq_keys,
+                    cfg.groq_enabled,
+                    &cfg.primary_model,
+                    &cfg.fallback_model,
+                    &cfg.groq_model,
+                    &cfg.groq_fallback_model,
+                    cfg.writer.as_ref(),
+                )
+                .await
+            };
+            let (mut agent_turn, _model) = match turn_res {
                 Ok(pair) => pair,
                 Err(err) => {
                     save_retry_on_err = total_executed == 0;
@@ -1459,10 +1794,25 @@ async fn process_audio_payload(
                     break;
                 }
             };
+            if let Err(err) = writing::prepare_turn(&mut agent_turn, stage_cmd) {
+                final_outcome = Err(err);
+                break;
+            }
+            // Validate the next writing scope before running any OS steps.
+            let next_scope = match agent_turn.writing.as_ref() {
+                Some(task) => match writing::advance_scope(stage_cmd, &task.scope, scope_offset) {
+                    Ok(offset) => offset,
+                    Err(err) => {
+                        final_outcome = Err(err);
+                        break;
+                    }
+                },
+                None => scope_offset,
+            };
             if !agent_turn.summary.is_empty() {
                 last_summary = agent_turn.summary.clone();
             }
-            if !agent_turn.message.is_empty() {
+            if agent_turn.writing.is_none() && !agent_turn.message.is_empty() {
                 overlay::show_toast(&agent_turn.message);
             } else if turn > 1 {
                 overlay::show_toast(&format!("Step {turn}/{max_turns}"));
@@ -1484,7 +1834,16 @@ async fn process_audio_payload(
                 break;
             }
 
-            if agent_turn.steps.is_empty() {
+            if agent_turn.steps.is_empty() && agent_turn.writing.is_none() {
+                if has_next_stage && total_executed > stage_start_count && last_err_sig.is_none() {
+                    next_stage!();
+                }
+                if has_next_stage {
+                    final_outcome = Err(
+                        "Could not verify this step. Remaining actions were not executed.".into(),
+                    );
+                    break;
+                }
                 let msg = if !agent_turn.message.is_empty() {
                     agent_turn.message.clone()
                 } else if total_executed > 0 {
@@ -1501,6 +1860,13 @@ async fn process_audio_payload(
                 break;
             }
 
+            if total_executed + agent_turn.steps.len() + usize::from(agent_turn.writing.is_some())
+                > max_total_steps
+            {
+                final_outcome =
+                    Err("Step limit reached. Ask for the remaining steps separately.".into());
+                break;
+            }
             let sum_for_turn = last_summary.clone();
             let steps_for_turn = agent_turn.steps.clone();
             let ctx_in = exec_ctx.clone();
@@ -1541,6 +1907,136 @@ async fn process_audio_payload(
                 break;
             }
 
+            use crate::computer_use::schema::ControlAction as Step;
+            let mut focused_this_turn = false;
+            for step in agent_turn.steps.iter().take(out.executed_steps) {
+                match step {
+                    Step::OpenApp { app_id } => {
+                        write_blocked = writing::shell(app_id);
+                        last_app = Some(app_id.clone());
+                        focused_this_turn = true;
+                    }
+                    Step::WindowControl { operation, .. } if operation == "focus" => {
+                        write_blocked = false;
+                        focused_this_turn = true;
+                    }
+                    Step::SendShortcut { .. }
+                    | Step::ClickUiElement { .. }
+                    | Step::OpenUrl { .. }
+                    | Step::OpenPath { .. } => {
+                        write_blocked = true;
+                        focused_this_turn = false;
+                        sequenced_target = None;
+                    }
+                    _ => {}
+                }
+            }
+            if focused_this_turn {
+                sequenced_target = if write_blocked {
+                    None
+                } else {
+                    exec_ctx.last_hwnd.and_then(|id| {
+                        win32_ops::capture_action_destination().filter(|w| w.hwnd == id)
+                    })
+                };
+            }
+            if agent_turn.writing.is_some() && out.executed_steps != agent_turn.steps.len() {
+                final_outcome =
+                    Err("Couldn’t open the destination. Focus a text field and ask again.".into());
+                break;
+            }
+            if out.executed_steps == agent_turn.steps.len() {
+                if let Some(writing) = agent_turn.writing {
+                    if crate::auth::control_session() != Some(control_session) {
+                        final_outcome = Err("Control session ended.".into());
+                        break;
+                    }
+                    // Unsafe or unverified focus means copy-only, never a
+                    // keyboard injection or send into the unintended field.
+                    let target = if write_blocked {
+                        None
+                    } else {
+                        sequenced_target.clone()
+                    };
+                    let continuing =
+                        agent_turn.status == crate::computer_use::schema::AgentStatus::Continue;
+                    let destination = writing.destination;
+                    let send = writing.send;
+                    let instruction = if writing.scope.trim().is_empty() {
+                        stage_cmd.clone()
+                    } else {
+                        writing.scope.trim().to_owned()
+                    };
+                    match control_write(
+                        &control_state,
+                        control_session,
+                        writing,
+                        accepting_edit,
+                        &instruction,
+                        stage_cmd,
+                        !continuing && !has_next_stage,
+                        target.clone(),
+                        &client,
+                        &cfg,
+                        &payload,
+                        sequence,
+                        &gemini_keys,
+                        &groq_keys,
+                        &profile,
+                        &snippets,
+                    )
+                    .await
+                    {
+                        Ok((label, reply, completed)) => {
+                            if (continuing || has_next_stage)
+                                && completed
+                                && writing::stage_can_continue(&label, destination, send)
+                            {
+                                total_executed += 1;
+                                scope_offset = next_scope;
+                                // Only verified delivery permits moving to the next stage.
+                                // Don't pass generated draft contents to the planner.
+                                obs_history.push(format!("Turn {turn}: [OK] writing step completed ({destination:?}). The spoken request fragment {:?} has already been executed. Do not repeat it.", instruction));
+                                if obs_history.len() > 6 {
+                                    obs_history.remove(0);
+                                }
+                                sequenced_target = target
+                                    .as_ref()
+                                    .and_then(win32_ops::refresh_action_destination);
+                                sequence = win32_ops::clipboard_sequence();
+                                if !continuing && has_next_stage {
+                                    next_stage!();
+                                }
+                                overlay::show_toast("Writing completed · Next step");
+                                final_outcome = Ok(crate::computer_use::ControlOutcome {
+                                    summary: "Sequence paused".into(),
+                                    executed_steps: total_executed,
+                                    pending: None,
+                                    message: "Writing completed. Remaining steps not verified."
+                                        .into(),
+                                });
+                                continue;
+                            }
+                            let summary = label.split(" · ").next().unwrap_or("Draft").to_string();
+                            let label = if continuing || has_next_stage {
+                                format!("{label} · Sequence paused")
+                            } else {
+                                label
+                            };
+                            draft_display = Some((label, reply));
+                            is_ask_user = !completed;
+                            final_outcome = Ok(crate::computer_use::ControlOutcome {
+                                summary,
+                                executed_steps: total_executed + usize::from(completed),
+                                pending: None,
+                                message: String::new(),
+                            });
+                        }
+                        Err(err) => final_outcome = Err(err),
+                    }
+                    break;
+                }
+            }
             let formatted_obs = crate::computer_use::format_observations(&out.observations);
             if !formatted_obs.is_empty() {
                 obs_history.push(format!("Turn {turn}:\n{formatted_obs}"));
@@ -1552,6 +2048,12 @@ async fn process_audio_payload(
             // Duplicate-failure guard prevents spinning when the same action keeps failing.
             let first_err = out.observations.iter().find(|o| !o.ok);
             if let Some(err_obs) = first_err {
+                // A failed explicitly ordered stage must not allow later actions
+                // to run, even if an AI subsequently reports an empty "done".
+                if stages.len() > 1 {
+                    final_outcome = Err(format!("{} Remaining sequence stopped.", err_obs.detail));
+                    break;
+                }
                 let sig = format!("{}:{}", err_obs.label, err_obs.detail);
                 if last_err_sig.as_deref() == Some(sig.as_str()) {
                     final_outcome = Err(err_obs.detail.clone());
@@ -1567,6 +2069,15 @@ async fn process_audio_payload(
             }
 
             if agent_turn.status == crate::computer_use::schema::AgentStatus::Done {
+                if has_next_stage {
+                    if total_executed > stage_start_count {
+                        next_stage!();
+                    }
+                    final_outcome = Err(
+                        "Could not verify this step. Remaining actions were not executed.".into(),
+                    );
+                    break;
+                }
                 let msg = if !agent_turn.message.is_empty() {
                     agent_turn.message.clone()
                 } else if total_executed == 1 {
@@ -1603,7 +2114,7 @@ async fn process_audio_payload(
         }
         match final_outcome {
             Ok(outcome) => {
-                let _ = st.mutate_workspace(|w| {
+                let changed = st.mutate_workspace(|w| {
                     if !is_ask_user && outcome.executed_steps > 0 {
                         w.pets.earn(unix_timestamp_ms(), false);
                     }
@@ -1614,7 +2125,26 @@ async fn process_audio_payload(
                         true,
                     );
                 });
-                if let Some(pending) = outcome.pending {
+                if outcome.pending.is_none() {
+                    if let Ok(mut memory) = st.control_memory.lock() {
+                        if crate::auth::control_session() == Some(control_session) {
+                            let memory = memory.current(control_session);
+                            if let Some(id) = last_app {
+                                memory.app = Some((id, Instant::now()));
+                            }
+                            memory.remember(&cmd_text, &outcome.summary);
+                        }
+                    }
+                }
+                if let Ok(snapshot) = changed {
+                    emit_workspace(&app, snapshot);
+                }
+                if let Some((label, reply)) = draft_display {
+                    st.set_phase(DictationPhase::Idle, None);
+                    overlay::set_mode(OverlayMode::Idle);
+                    overlay::show_ai_reply(&label, &reply);
+                    emit_status(&app);
+                } else if let Some(pending) = outcome.pending {
                     if let Ok(mut g) = st.pending_control.lock() {
                         if crate::auth::control_session() != Some(control_session) {
                             drop(g);
@@ -1678,7 +2208,7 @@ async fn process_audio_payload(
     let result = if is_action {
         providers::run_ai_action(
             &client,
-            &payload.wav_bytes,
+            providers::ActionInput::Voice(&payload.wav_bytes),
             &gemini_keys,
             &groq_keys,
             cfg.groq_enabled,
@@ -1782,17 +2312,14 @@ async fn process_audio_payload(
                     win32_ops::inject_text(&text_to_paste, tgt.as_ref(), false)
                 })
                 .await;
-                match paste_res {
-                    Ok(Ok(win32_ops::PasteOutcome::Confirmed)) => pasted = true,
-                    Ok(Ok(
-                        win32_ops::PasteOutcome::AvailableOnClipboard
-                        | win32_ops::PasteOutcome::CopiedWithoutPaste,
-                    )) => copied_fallback = true,
-                    Ok(Ok(win32_ops::PasteOutcome::Unverified)) => {}
-                    Ok(Err(_)) | Err(_) => {
-                        copied_fallback = win32_ops::copy_text_to_clipboard(&final_text).is_ok();
-                    }
-                }
+                let normalized = match paste_res {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(_)) | Err(_) => Err(()),
+                };
+                (pasted, copied_fallback, paste_uncertain) =
+                    finish_dictate_delivery(normalized, || {
+                        win32_ops::copy_text_to_clipboard(&final_text).is_ok()
+                    });
             }
 
             let target_app = final_target
@@ -1846,7 +2373,7 @@ async fn process_audio_payload(
             } else if copied_fallback {
                 st.set_phase(
                     DictationPhase::Idle,
-                    Some(if is_action && !paste_uncertain {
+                    Some(if !paste_uncertain {
                         "Text copied. Click your text field and press Ctrl+V.".to_string()
                     } else {
                         "Text copied. If it’s missing, click your text field and press Ctrl+V."
@@ -1863,18 +2390,23 @@ async fn process_audio_payload(
                         &final_display,
                     );
                 } else {
-                    overlay::show_toast("Copied");
+                    overlay::show_toast("Copied · Ctrl+V");
                 }
                 overlay::set_mode(OverlayMode::Idle);
             } else {
                 st.set_phase(
                     DictationPhase::Idle,
-                    if is_action && !pasted {
+                    if !pasted && (is_action || cfg.auto_paste) {
                         Some(if paste_uncertain {
-                            "Paste not confirmed. Check the editor, then copy from history if needed."
-                                .to_string()
-                        } else {
+                            if is_action {
+                                "Paste not confirmed. Check the editor, then copy from history if needed.".to_string()
+                            } else {
+                                "Saved to history. Couldn’t confirm paste — copy from History if needed.".to_string()
+                            }
+                        } else if is_action {
                             "Reply saved to history. Clipboard was unavailable or changed.".to_string()
+                        } else {
+                            "Saved to history. Clipboard was unavailable — copy from History.".to_string()
                         })
                     } else {
                         None
@@ -1891,6 +2423,8 @@ async fn process_audio_payload(
                         },
                         &final_display,
                     );
+                } else if !pasted && cfg.auto_paste {
+                    overlay::show_toast("Check history");
                 }
                 overlay::set_mode(if pasted {
                     OverlayMode::Done
@@ -1962,7 +2496,7 @@ fn push_action_memory(state: &AppState, request: &str, reply: &str, was_clarific
     guard.push((
         providers::ActionTurn {
             request: clip_chars(request, 320),
-            reply: clip_chars(reply, 480),
+            reply: clip_chars(reply, 4000),
             was_clarification,
         },
         now,
@@ -2164,6 +2698,42 @@ mod note_tests {
                 || false
             ),
             (false, false, true)
+        );
+    }
+
+    #[test]
+    fn dictate_delivery_keeps_clipboard_and_never_clobbers_newer_copy() {
+        use std::cell::Cell;
+        let copies = Cell::new(0);
+        let copy = || {
+            copies.set(copies.get() + 1);
+            true
+        };
+        assert_eq!(
+            finish_dictate_delivery(Ok(win32_ops::PasteOutcome::Confirmed), copy),
+            (true, false, false)
+        );
+        assert_eq!(
+            finish_dictate_delivery(Ok(win32_ops::PasteOutcome::CopiedWithoutPaste), copy),
+            (false, true, false)
+        );
+        assert_eq!(
+            finish_dictate_delivery(Ok(win32_ops::PasteOutcome::AvailableOnClipboard), copy),
+            (false, true, true)
+        );
+        // Unverified means clipboard sequence changed; do not overwrite user's newer copy.
+        assert_eq!(
+            finish_dictate_delivery(Ok(win32_ops::PasteOutcome::Unverified), copy),
+            (false, false, true)
+        );
+        assert_eq!(copies.get(), 0);
+        // Pre-insert rejection falls back to copying clean text once.
+        assert_eq!(finish_dictate_delivery(Err(()), copy), (false, true, false));
+        assert_eq!(copies.get(), 1);
+        // Clipboard failure surfaces clearly as (false, false, false).
+        assert_eq!(
+            finish_dictate_delivery(Err(()), || false),
+            (false, false, false)
         );
     }
 

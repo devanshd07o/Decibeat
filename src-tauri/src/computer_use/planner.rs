@@ -116,8 +116,9 @@ pub async fn plan_agent_turn(
     writer: Option<&Writer>,
 ) -> Result<(AgentTurn, String), String> {
     let rag_ctx = retrieve_context(command_text, active_window_title, open_windows, 8);
-    let system_prompt =
+    let mut system_prompt =
         build_agent_system_prompt(&rag_ctx, roots_summary, turn, max_turns, observations);
+    system_prompt.push_str(super::writing::PROMPT);
     let use_groq = groq_enabled && !groq_keys.is_empty();
 
     let mut last_err = String::from("Connect an AI model in Settings to use Control mode.");
@@ -131,10 +132,7 @@ pub async fn plan_agent_turn(
                 }
             },
             Err(err) => {
-                eprintln!(
-                    "[decibeat] Control writer failed ({}): {err}",
-                    w.provider.name()
-                );
+                eprintln!("[decibeat] Control writer failed ({})", w.provider.name());
                 last_err = err;
             }
         }
@@ -159,7 +157,7 @@ pub async fn plan_agent_turn(
                 }
             },
             Err(err) => {
-                eprintln!("[decibeat] Control Groq planner failed: {err}");
+                eprintln!("[decibeat] Control Groq planner failed");
                 last_err = err;
             }
         }
@@ -184,7 +182,7 @@ pub async fn plan_agent_turn(
                 }
             },
             Err(err) => {
-                eprintln!("[decibeat] Control Gemini planner failed: {err}");
+                eprintln!("[decibeat] Control Gemini planner failed");
                 last_err = err;
             }
         }
@@ -243,6 +241,68 @@ pub async fn plan_command(
 mod tests {
     use super::*;
     use crate::computer_use::schema::first_gate_index;
+
+    #[test]
+    #[ignore = "uses configured AI provider with synthetic prompts only, no OS actions"]
+    fn live_control_writing_routing_smoke() {
+        use crate::computer_use::writing::{self, Destination, Mode};
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let client = crate::providers::build_shared_client();
+            let cfg = crate::settings::load_settings();
+            let (gemini, _) = crate::vault::load_gemini_keys_with_source().unwrap_or_default();
+            let (groq, _) = crate::vault::load_groq_keys_with_source().unwrap_or_default();
+            assert!(!gemini.is_empty() || !groq.is_empty(), "No configured API keys");
+            let command = "WhatsApp pe ek chhota message likh do ki demo kal hai. Do not send.";
+            let (mut planned, _) = plan_agent_turn(
+                &client, command, Some("WhatsApp"), &["WhatsApp".into()], "", 1, 8,
+                None, &gemini, &groq, cfg.groq_enabled, &cfg.primary_model,
+                &cfg.fallback_model, &cfg.groq_model, &cfg.groq_fallback_model, cfg.writer.as_ref()
+            ).await.expect("Live draft planner unavailable");
+            writing::prepare_turn(&mut planned, command).expect("Live draft was rejected");
+            let task = planned.writing.expect("Planner skipped requested writing"); println!("Synthetic planner route: {:?}", task);
+            assert_eq!(task.mode, Mode::AiAction);
+            assert_eq!(task.destination, Destination::Cursor);
+            assert!(!task.send);
+            let instruction = if task.scope.is_empty() { command } else { &task.scope };
+            let generated = crate::providers::run_ai_action(
+                &client, crate::providers::ActionInput::Control(instruction),
+                &gemini, &groq, cfg.groq_enabled, &cfg.primary_model, &cfg.fallback_model,
+                &cfg.groq_model, &cfg.groq_fallback_model, &cfg.groq_stt_model,
+                cfg.writer.as_ref(), &cfg.language_mode, &cfg.preferred_coding_lang,
+                None, &[], None, &crate::storage::PersonalProfile::default(), &[], &[],
+            ).await.expect("Live guarded writer unavailable");
+            assert!(!generated.needs_clarification && !generated.refined_text.trim().is_empty());
+            println!("PASS actual provider: Control -> AI Action draft, no send");
+            let mixed = "type exactly Hello then open Notepad then draft a meeting reminder and copy to clipboard";
+            let stages = writing::split_commands(mixed);
+            assert_eq!(stages.len(), 3);
+            let first = writing::literal_stage(&stages[0]).expect("First exact writing missing");
+            assert_eq!(first.mode, Mode::Dictate);
+            assert_eq!(first.text, "Hello");
+            println!("PASS local: mixed request starts with verbatim dictation before opening apps");
+            let (mut stage, _) = plan_agent_turn(
+                &client, &stages[1], Some("WhatsApp"), &["WhatsApp".into(), "Notepad".into()], "", 1, 8,
+                None, &gemini, &groq, cfg.groq_enabled, &cfg.primary_model, &cfg.fallback_model,
+                &cfg.groq_model, &cfg.groq_fallback_model, cfg.writer.as_ref()
+            ).await.expect("Control planner unavailable");
+            writing::prepare_turn(&mut stage, &stages[1]).expect("Control stage rejected");
+            assert!(stage.steps.iter().any(|step| matches!(step,
+                crate::computer_use::schema::ControlAction::OpenApp { app_id } if app_id == "notepad")));
+            assert!(stage.writing.is_none(), "Control stage must not generate any text");
+            println!("PASS actual provider: next stage opens Notepad, does not repeat dictation");
+            let (mut stage, _) = plan_agent_turn(
+                &client, &stages[2], Some("Notepad"), &["Notepad".into()], "", 1, 8,
+                None, &gemini, &groq, cfg.groq_enabled, &cfg.primary_model, &cfg.fallback_model,
+                &cfg.groq_model, &cfg.groq_fallback_model, cfg.writer.as_ref()
+            ).await.expect("Clipboard AI planner unavailable");
+            writing::prepare_turn(&mut stage, &stages[2]).expect("Clipboard AI stage rejected");
+            let final_task = stage.writing.expect("No final AI writing step");
+            assert_eq!(final_task.mode, Mode::AiAction);
+            assert_eq!(final_task.destination, Destination::Clipboard);
+            assert!(!final_task.send);
+            println!("PASS actual provider: last stage AI Action -> clipboard only");
+        });
+    }
 
     #[test]
     #[ignore = "runs complex live Mode 3 AI planner scenarios with configured vault keys (no OS execution)"]

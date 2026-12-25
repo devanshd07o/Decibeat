@@ -234,11 +234,13 @@ mod win_e2e {
             let _ = decibeat_lib::computer_use::executor::execute_action(
                 &decibeat_lib::computer_use::schema::ControlAction::SendShortcut {
                     keys: vec!["CTRL".into(), "A".into()],
+                    count: None,
                 },
             );
             let _ = decibeat_lib::computer_use::executor::execute_action(
                 &decibeat_lib::computer_use::schema::ControlAction::SendShortcut {
                     keys: vec!["DELETE".into()],
+                    count: None,
                 },
             );
             thread::sleep(Duration::from_millis(200));

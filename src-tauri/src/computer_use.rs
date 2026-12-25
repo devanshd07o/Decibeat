@@ -8,6 +8,7 @@ pub mod planner;
 pub mod rag;
 pub mod schema;
 pub mod uia;
+pub mod writing;
 
 use serde::Serialize;
 

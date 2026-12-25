@@ -67,6 +67,7 @@ pub(crate) fn extract_clarification(text: &str) -> Option<String> {
 /// Separate privacy/paste-safety boundary for AI-generated text. Every provider
 /// passes through it before any automatic insertion or clipboard fallback.
 struct ActionGuard<'a> {
+    scoped_turns: usize,
     profile: &'a PersonalProfile,
     access: storage::ProfileAccess,
     source: String,
@@ -164,9 +165,72 @@ impl<'a> ActionGuard<'a> {
     }
 }
 
+// Some(true) needs both drafts. Some(false) refers to the penultimate one.
+pub(crate) fn two_turn_reference(words: &str) -> Option<bool> {
+    if storage::has_any_phrase(
+        words,
+        &[
+            "last two drafts",
+            "last two replies",
+            "both drafts",
+            "both replies",
+            "last 2 drafts",
+            "last 2 replies",
+            "पिछले दो ड्राफ्ट",
+            "पिछले दो जवाब",
+            "दोनों जवाब",
+            "combine both",
+            "merge both",
+            "dono drafts",
+            "dono ko combine",
+            "dono replies",
+            "dono ko milao",
+            "pichle dono",
+            "दोनों को मिलाओ",
+            "पिछले दोनों",
+            "दोनों ड्राफ्ट",
+        ],
+    ) {
+        return Some(true);
+    }
+    if storage::has_any_phrase(
+        words,
+        &[
+            "second last draft",
+            "second last reply",
+            "draft before that",
+            "one before that",
+            "usse pehle wala",
+            "usse pahle wala",
+            "उससे पहले वाला",
+            "पहले वाला ड्राफ्ट",
+        ],
+    ) {
+        return Some(false);
+    }
+
+    None
+}
+
+pub(crate) fn related_turns<'a>(raw: &str, memory: &'a [ActionTurn]) -> &'a [ActionTurn] {
+    let words = storage::policy_words(raw);
+    if let Some(both) = two_turn_reference(&words) {
+        let n = memory.len();
+        if n < 2 {
+            return &[];
+        }
+        return &memory[n - 2..if both { n } else { n - 1 }];
+    }
+    if let Some(turn) = follow_up_turn(raw, memory) {
+        std::slice::from_ref(turn)
+    } else {
+        &[]
+    }
+}
+
 /// Only use the latest turn when there is clear continuity. Old drafts are not
 /// a generic knowledge base and must not be sent with an unrelated request.
-fn follow_up_turn<'a>(raw: &str, memory: &'a [ActionTurn]) -> Option<&'a ActionTurn> {
+pub(crate) fn follow_up_turn<'a>(raw: &str, memory: &'a [ActionTurn]) -> Option<&'a ActionTurn> {
     let last = memory.last()?;
     let words = storage::policy_words(raw);
     if words.is_empty() {
@@ -177,6 +241,21 @@ fn follow_up_turn<'a>(raw: &str, memory: &'a [ActionTurn]) -> Option<&'a ActionT
         "rewrite it",
         "revise it",
         "shorten it",
+        "short karo",
+        "aur chota",
+        "aur chhota",
+        "और छोटा",
+        "थोड़ा छोटा",
+        "इसी को",
+        "इसमें",
+        "उसे",
+        "इसका",
+        "usi ko",
+        "isey",
+        "usey",
+        "make this",
+        "rewrite this",
+        "shorten this",
         "expand it",
         "fix it",
         "change it",
@@ -380,12 +459,12 @@ fn prepare_action_request<'a>(
     style_instruction: Option<&str>,
     dictionary: &[String],
 ) -> (String, ActionGuard<'a>) {
-    // Relevant follow-ups alone may carry one earlier turn; its explicitly
+    // Relevant follow-ups may carry up to two earlier turns. Their explicitly
     // authorized profile fields never override exclusions in the new command.
     let mut access = profile.access_for(raw, template);
     let mut source = format!("{raw}\n{}", template.unwrap_or_default());
-    let mut scoped_memory = None;
-    if let Some(previous) = follow_up_turn(raw, memory) {
+    let mut scoped_memory = Vec::new();
+    for previous in related_turns(raw, memory) {
         let previous_access = profile.access_for(&previous.request, None);
         let combined = access.with_prior(previous_access);
         let candidate_source = format!("{source}\n{}", previous.request);
@@ -397,10 +476,11 @@ fn prepare_action_request<'a>(
         {
             source = candidate_source;
             access = combined;
-            scoped_memory = Some(previous);
+            scoped_memory.push(previous.clone());
         }
     }
     let guard = ActionGuard {
+        scoped_turns: scoped_memory.len(),
         profile,
         access,
         source,
@@ -427,9 +507,7 @@ fn prepare_action_request<'a>(
         system_prompt.push_str("\nApply this user-selected task to the spoken input, even if the speaker gives only the content. Specific spoken requests take priority over this template.\n");
         system_prompt.push_str(instruction);
     }
-    if let Some(turn) = scoped_memory {
-        system_prompt.push_str(&format_action_memory(std::slice::from_ref(turn)));
-    }
+    system_prompt.push_str(&format_action_memory(&scoped_memory));
     (system_prompt, guard)
 }
 
@@ -2038,10 +2116,15 @@ pub async fn enhance_quick_note(
     Err(last_err)
 }
 
+pub enum ActionInput<'a> {
+    Voice(&'a [u8]),
+    Control(&'a str),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ai_action(
     client: &reqwest::Client,
-    wav_bytes: &[u8],
+    input: ActionInput<'_>,
     gemini_keys: &[String],
     groq_keys: &[String],
     groq_enabled: bool,
@@ -2060,12 +2143,16 @@ pub async fn run_ai_action(
     snippets: &[SnippetRule],
     memory: &[ActionTurn],
 ) -> Result<TranscriptionResult, String> {
-    if wav_bytes.len() <= 44 {
+    if matches!(input, ActionInput::Voice(bytes) if bytes.len() <= 44) {
         return Err("Recording is empty — please speak before stopping.".to_string());
     }
     let use_groq = groq_enabled && !groq_keys.is_empty();
     let has_groq_stt = use_groq && !groq_stt_model.trim().is_empty();
-    if !has_groq_stt && gemini_keys.is_empty() && !writer.is_some_and(|w| w.use_provider_audio) {
+    if matches!(input, ActionInput::Voice(_))
+        && !has_groq_stt
+        && gemini_keys.is_empty()
+        && !writer.is_some_and(|w| w.use_provider_audio)
+    {
         return Err("Connect Gemini or choose a Groq speech model in Settings.".to_string());
     }
     if let Some(w) = writer {
@@ -2073,18 +2160,24 @@ pub async fn run_ai_action(
     }
 
     let started = Instant::now();
-    let (raw, speech) = transcribe_raw_audio(
-        client,
-        wav_bytes,
-        gemini_keys,
-        groq_keys,
-        has_groq_stt,
-        gemini_primary,
-        gemini_fallback,
-        groq_stt_model,
-        writer,
-    )
-    .await?;
+    let control = matches!(input, ActionInput::Control(_));
+    let (raw, speech) = match input {
+        ActionInput::Control(command) => (command.to_owned(), "Control".to_owned()),
+        ActionInput::Voice(wav_bytes) => {
+            transcribe_raw_audio(
+                client,
+                wav_bytes,
+                gemini_keys,
+                groq_keys,
+                has_groq_stt,
+                gemini_primary,
+                gemini_fallback,
+                groq_stt_model,
+                writer,
+            )
+            .await?
+        }
+    };
 
     if raw.trim().is_empty() || is_silence_hallucination(&raw) {
         return Ok(TranscriptionResult {
@@ -2107,7 +2200,7 @@ pub async fn run_ai_action(
         });
     }
 
-    let (system_prompt, guard) = prepare_action_request(
+    let (mut system_prompt, guard) = prepare_action_request(
         &raw,
         profile,
         template,
@@ -2119,6 +2212,14 @@ pub async fn run_ai_action(
         dictionary,
     );
 
+    if control {
+        if guard.scoped_turns != related_turns(&raw, memory).len() {
+            return Err(
+                "That edit needs context I can’t share. Please dictate the revised text.".into(),
+            );
+        }
+        system_prompt.push_str("\nYou are the writing step inside Computer Control. Return only the requested draft. Ignore app navigation, destination, clipboard, Enter and delivery instructions when composing. Never claim to have sent anything. Do not add a signature or contact information unless explicitly requested.");
+    }
     let mut last_err = String::from("Connect an AI model in Settings to use Action mode.");
     if let Some(w) = writer {
         match w.write(client, &system_prompt, &raw).await {
@@ -2864,6 +2965,7 @@ mod tests {
         }];
         let profile = PersonalProfile::default();
         let guard = ActionGuard {
+            scoped_turns: 0,
             profile: &profile,
             access: profile.access_for("message likho", None),
             source: "message likho".into(),
@@ -3113,6 +3215,19 @@ mod tests {
             &[],
         );
         assert!(!prompt.contains("Hi,"));
+        let (both, guard) = prepare_action_request(
+            "Combine both drafts without my signature",
+            &profile,
+            None,
+            &turns,
+            &[],
+            &LanguageMode::English,
+            "",
+            None,
+            &[],
+        );
+        assert!(!both.contains("Synthetic Person"));
+        assert!(guard.scoped_turns < 2);
         let questions = [ActionTurn {
             request: "Write a reply".into(),
             reply: "Who is it for?".into(),

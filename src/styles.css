@@ -5741,3 +5741,11 @@ select:disabled {
     .control-entry .control-back { min-height:34px; padding:0 10px; }
   }
 }
+
+.control-section.control-writing { padding:16px; border-radius:16px; background:linear-gradient(110deg,#f7fffc,#eef8f8); border-color:#b8d9d7; }
+.control-writing summary { cursor:pointer; font-weight:700; color:#00645d; font-size:.94rem; }
+.control-writing details[open] > * + * { margin-top:12px; }
+.control-memory-item { border-top:1px solid #c9dfdd; padding-block:8px; }
+.control-memory-item > div { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; align-items:center; }
+.control-memory-item p { margin:4px 0; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; max-height:11rem; overflow:auto; font-size:15px; line-height:1.58; }
+.control-edit-tip { display:grid; gap:4px; background:#def3ef; color:#164945; font-size:.94rem; padding:12px 14px; border-left:3px solid #007c74; border-radius:0 12px 12px 0; }

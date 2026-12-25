@@ -43,6 +43,42 @@ fn same_destination(target: &TargetWindow, hwnd: isize, pid: u32, control: isize
         && target.focused_control == control
 }
 
+// Dictate also works in Electron/Chromium windows where GetGUIThreadInfo can
+// return hwndFocus == 0 while the foreground HWND and PID are unchanged.
+// Non-zero differing child handles are still rejected.
+fn same_dictation_destination(
+    target: &TargetWindow,
+    hwnd: isize,
+    pid: u32,
+    control: isize,
+) -> bool {
+    pid != 0
+        && hwnd != 0
+        && target.hwnd == hwnd
+        && target.process_id == pid
+        && (target.focused_control == 0 || control == 0 || target.focused_control == control)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostPastePlan {
+    ConfirmAndRestore,
+    KeepOnClipboard,
+    LeaveNewerClipboard,
+}
+
+// Only restore the prior clipboard when insertion was explicitly confirmed.
+// When Ctrl+V was sent or blocked without confirmation, preserve our text on
+// the clipboard unless the user already copied something newer.
+fn post_paste_plan(confirmed: bool, clipboard_still_ours: bool) -> PostPastePlan {
+    if confirmed {
+        PostPastePlan::ConfirmAndRestore
+    } else if clipboard_still_ours {
+        PostPastePlan::KeepOnClipboard
+    } else {
+        PostPastePlan::LeaveNewerClipboard
+    }
+}
+
 fn windows_lines(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -554,6 +590,9 @@ mod platform {
     }
 
     fn send_ctrl_v() -> Result<(), String> {
+        send_chord(VK_V, true)
+    }
+    fn send_chord(key: VIRTUAL_KEY, ctrl: bool) -> Result<(), String> {
         let make_key =
             |vk: VIRTUAL_KEY,
              flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS| {
@@ -572,15 +611,16 @@ mod platform {
             };
         let inputs = [
             make_key(VK_CONTROL, Default::default()),
-            make_key(VK_V, Default::default()),
-            make_key(VK_V, KEYEVENTF_KEYUP),
+            make_key(key, Default::default()),
+            make_key(key, KEYEVENTF_KEYUP),
             make_key(VK_CONTROL, KEYEVENTF_KEYUP),
         ];
-        // SAFETY: inputs is a valid stack array matching len passed to SendInput.
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        let inputs = if ctrl { &inputs[..] } else { &inputs[1..3] };
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent != inputs.len() as u32 {
             return Err(
-                "SendInput failed to inject Ctrl+V (target window may be elevated).".to_string(),
+                "Windows could not deliver the shortcut (target window may be elevated)."
+                    .to_string(),
             );
         }
         Ok(())
@@ -718,6 +758,7 @@ mod platform {
         text: &str,
         protected: &mut bool,
         expected_runtime: Option<&[i32]>,
+        whole: bool,
     ) -> Option<bool> {
         use windows::Win32::System::Com::*;
         use windows::Win32::UI::Accessibility::*;
@@ -744,6 +785,18 @@ mod platform {
             }
             let pattern: IUIAutomationTextPattern =
                 field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            if whole {
+                let limit = i32::try_from(text.encode_utf16().count())
+                    .ok()?
+                    .checked_add(2)?;
+                let actual = pattern
+                    .DocumentRange()
+                    .ok()?
+                    .GetText(limit)
+                    .ok()?
+                    .to_string();
+                return Some(super::windows_lines(&actual) == super::windows_lines(text));
+            }
             let range = pattern.GetSelection().ok()?.GetElement(0).ok()?;
             let start = TextPatternRangeEndpoint_Start;
             let end = TextPatternRangeEndpoint_End;
@@ -773,7 +826,7 @@ mod platform {
         let expected = expected_runtime.map(<[i32]>::to_vec);
         let (matched, password) = bounded_accessibility_probe(move || {
             let mut password = false;
-            let matched = matches_paste(&text, &mut password, expected.as_deref());
+            let matched = matches_paste(&text, &mut password, expected.as_deref(), false);
             (matched, password)
         })?;
         *protected = password;
@@ -901,6 +954,167 @@ mod platform {
         })
     }
 
+    fn same_editor(a: &TargetWindow, b: &TargetWindow) -> bool {
+        use super::ActionCursor::*;
+        super::same_destination(a, b.hwnd, b.process_id, b.focused_control)
+            && match (&a.action_cursor, &b.action_cursor) {
+                (Some(Native { .. }), Some(Native { .. })) => true,
+                (
+                    Some(Accessible { runtime_id: x, .. }),
+                    Some(Accessible { runtime_id: y, .. }),
+                ) => x == y,
+                _ => false,
+            }
+    }
+
+    fn unmodified() -> bool {
+        [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+            .iter()
+            .all(|key| unsafe { GetAsyncKeyState(key.0 as i32) >= 0 })
+    }
+
+    fn current_field(reference: &TargetWindow) -> Option<TargetWindow> {
+        capture_action_destination().filter(|now| same_editor(reference, now))
+    }
+
+    // Refresh selection only in the same verified editor after our own writing.
+    pub fn refresh_action_destination(reference: &TargetWindow) -> Option<TargetWindow> {
+        current_field(reference).filter(|now| {
+            now.title.trim_start_matches('*') == reference.title.trim_start_matches('*')
+        })
+    }
+
+    // Compare a bounded span locally. Never log, persist or send the field contents.
+    pub fn draft_matches(reference: &TargetWindow, text: &str) -> bool {
+        let Some(now) = current_field(reference) else {
+            return false;
+        };
+        match now.action_cursor {
+            Some(super::ActionCursor::Native { .. }) => {
+                let field = HWND(now.focused_control as *mut _);
+                native_field_matches(field, text)
+            }
+            Some(super::ActionCursor::Accessible { runtime_id, .. }) => {
+                let expected = text.to_string();
+                bounded_accessibility_probe(move || {
+                    matches_paste(&expected, &mut false, Some(&runtime_id), true)
+                }) == Some(Some(true))
+            }
+            None => false,
+        }
+    }
+
+    fn native_field_matches(field: HWND, text: &str) -> bool {
+        let mut buf = vec![0u16; super::windows_lines(text).encode_utf16().count() + 3];
+        let Some(n) = edit_message(field, 0x000D, buf.len(), buf.as_mut_ptr() as isize) else {
+            return false;
+        };
+        n < buf.len() - 1
+            && super::windows_lines(&String::from_utf16_lossy(&buf[..n]))
+                == super::windows_lines(text)
+    }
+
+    pub fn can_revise(previous: &TargetWindow, field: &TargetWindow, text: &str) -> bool {
+        same_editor(previous, field)
+            && previous.title.trim_start_matches('*') == field.title.trim_start_matches('*')
+            && draft_matches(field, text)
+    }
+
+    pub fn select_previous(
+        previous: &TargetWindow,
+        field: &TargetWindow,
+        text: &str,
+    ) -> Option<TargetWindow> {
+        if !can_revise(previous, field, text) || !unmodified() {
+            return None;
+        }
+        let now = current_field(field)?;
+        if field.action_cursor != now.action_cursor || field.title != now.title {
+            return None;
+        }
+        match field.action_cursor.as_ref()? {
+            super::ActionCursor::Native { .. } => {
+                edit_message(HWND(field.focused_control as *mut _), 0xb1, 0, -1)?;
+            }
+            super::ActionCursor::Accessible { .. } => {
+                use windows::Win32::UI::Input::KeyboardAndMouse::VK_A;
+                send_chord(VK_A, true).ok()?;
+                thread::sleep(Duration::from_millis(80));
+            }
+        }
+        let selected = current_field(field)?;
+        let (start, end) = match selected.action_cursor.as_ref()? {
+            super::ActionCursor::Native { start, end } => (*start as usize, *end as usize),
+            super::ActionCursor::Accessible { start, end, .. } => (*start as usize, *end as usize),
+        };
+        let simple = text.replace("\r\n", "\n");
+        if start != 0
+            || ![
+                simple.chars().count(),
+                simple.encode_utf16().count(),
+                super::windows_lines(text).encode_utf16().count(),
+            ]
+            .contains(&end)
+            || !draft_matches(field, text)
+        {
+            return None;
+        }
+        Some(selected)
+    }
+
+    pub fn review_enter(field: &TargetWindow, text: &str, session: u64) -> &'static str {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        };
+        let valid = || crate::auth::control_session() == Some(session);
+        let Some(before) = current_field(field) else {
+            return "Not sent · Check the draft";
+        };
+        if !valid()
+            || text.chars().count() > 900
+            || !draft_matches(&before, text)
+            || before.title != field.title
+            || !crate::computer_use::writing::chat_title(&before.title)
+        {
+            return "Not sent · Review manually";
+        }
+        let start = std::time::Instant::now();
+        let message=format!("Check the open chat in {}.\n\n{}\n\nPress Enter here? This may send the message immediately.",before.title,text);
+        let prompt: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        let approved = unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(prompt.as_ptr()),
+                windows::core::w!("Decibeat · Review before Enter"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        } == IDYES;
+        if !approved {
+            return "Cancelled · Draft kept";
+        }
+        thread::sleep(Duration::from_millis(160));
+        if start.elapsed() > Duration::from_secs(60) || !valid() || !draft_matches(&before, text) {
+            return "Not sent · Review manually";
+        }
+        let Some(now) = current_field(&before) else {
+            return "Not sent · Focus changed";
+        };
+        if now.action_cursor != before.action_cursor
+            || now.title != before.title
+            || !unmodified()
+            || !valid()
+            || unsafe { GetForegroundWindow() }.0 as isize != before.hwnd
+        {
+            return "Not sent · Target changed";
+        }
+        if send_chord(VK_RETURN, false).is_ok() {
+            "Enter pressed · Check chat"
+        } else {
+            "Check chat · No retry"
+        }
+    }
+
     pub fn inject_text(
         text: &str,
         target: Option<&TargetWindow>,
@@ -919,7 +1133,11 @@ mod platform {
                 return false;
             }
             let (pid, control) = focus_identity(current);
-            super::same_destination(win, current.0 as isize, pid, control)
+            if action {
+                super::same_destination(win, current.0 as isize, pid, control)
+            } else {
+                super::same_dictation_destination(win, current.0 as isize, pid, control)
+            }
         };
         if !focused() {
             return Err("Destination changed.".into());
@@ -960,22 +1178,22 @@ mod platform {
             return Err("Destination or selection changed.".into());
         }
         let mut protected = false;
-        let before = if action {
-            action_matches_paste(&text, &mut protected, expected_runtime)
-        } else {
-            matches_paste(&text, &mut protected, expected_runtime)
-        };
+        // Bound UIA queries for both modes so sluggish Electron/Chromium trees
+        // never stall Refining indefinitely.
+        let before = action_matches_paste(&text, &mut protected, expected_runtime);
         if protected || (action && before != Some(false)) {
             return Err("No unambiguous editable destination.".into());
         }
         // Wait for a stop shortcut to be released instead of synthesizing key-up
-        // events for keys the user is holding.
+        // events for keys the user is holding. Dictate waits longer because
+        // Ctrl+Alt+Space releases often exceed 450 ms.
         let modifiers_down = || {
             [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
                 .iter()
                 .any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) < 0 })
         };
-        for _ in 0..30 {
+        let modifier_polls = if action { 30 } else { 80 };
+        for _ in 0..modifier_polls {
             if !modifiers_down() {
                 break;
             }
@@ -1004,18 +1222,12 @@ mod platform {
             || unsafe { GetClipboardSequenceNumber() } != seq
             || !focused()
         {
-            if action {
-                return Ok(if unsafe { GetClipboardSequenceNumber() } == seq {
-                    PasteOutcome::CopiedWithoutPaste
-                } else {
-                    // User copied newer data; the caller must not overwrite it.
-                    PasteOutcome::Unverified
-                });
-            }
-            if let Some(prev) = previous {
-                let _ = write_clipboard_utf16(&prev, Some(seq));
-            }
-            return Ok(PasteOutcome::Unverified);
+            return Ok(if unsafe { GetClipboardSequenceNumber() } == seq {
+                PasteOutcome::CopiedWithoutPaste
+            } else {
+                // User copied newer data; the caller must not overwrite it.
+                PasteOutcome::Unverified
+            });
         }
         let sent = send_ctrl_v();
         let mut confirmed = false;
@@ -1025,11 +1237,7 @@ mod platform {
                 if !focused() {
                     break;
                 }
-                let matched = if action {
-                    action_matches_paste(&text, &mut protected, expected_runtime)
-                } else {
-                    matches_paste(&text, &mut protected, expected_runtime)
-                };
+                let matched = action_matches_paste(&text, &mut protected, expected_runtime);
                 if matched == Some(true) && focused() {
                     confirmed = true;
                     break;
@@ -1037,16 +1245,21 @@ mod platform {
             }
         }
         // A delivered Ctrl+V is not proof of insertion. Never automatically send
-        // it twice. Keep an unconfirmed Action available for manual paste.
-        if !confirmed && (action || sent.is_err()) {
-            return Ok(if unsafe { GetClipboardSequenceNumber() } == seq {
-                PasteOutcome::AvailableOnClipboard
-            } else {
-                PasteOutcome::Unverified
-            });
+        // it twice. Keep unconfirmed text on the clipboard unless the user has
+        // already copied something newer.
+        let still_ours = unsafe { GetClipboardSequenceNumber() } == seq;
+        match super::post_paste_plan(confirmed, still_ours) {
+            super::PostPastePlan::KeepOnClipboard => {
+                return Ok(if sent.is_err() {
+                    PasteOutcome::CopiedWithoutPaste
+                } else {
+                    PasteOutcome::AvailableOnClipboard
+                });
+            }
+            super::PostPastePlan::LeaveNewerClipboard => return Ok(PasteOutcome::Unverified),
+            super::PostPastePlan::ConfirmAndRestore => {}
         }
         if let Some(snapshot) = previous_action {
-            // Only confirmed Action reaches here; leave a later user copy alone.
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(650));
                 restore_action_clipboard(snapshot, seq);
@@ -1059,11 +1272,7 @@ mod platform {
                 }
             });
         }
-        Ok(if confirmed {
-            PasteOutcome::Confirmed
-        } else {
-            PasteOutcome::Unverified
-        })
+        Ok(PasteOutcome::Confirmed)
     }
 
     #[test]
@@ -1088,6 +1297,33 @@ mod platform {
         let mut missing = original.clone();
         missing.focused_control = 0;
         assert!(!super::same_destination(&missing, 11, 22, 0));
+        // Dictate allows missing child hwndFocus (common in Electron/Chromium)
+        // when the foreground window and PID match, but still rejects another
+        // non-zero child control, window, or process.
+        assert!(super::same_dictation_destination(&missing, 11, 22, 0));
+        assert!(super::same_dictation_destination(&original, 11, 22, 0));
+        assert!(super::same_dictation_destination(&missing, 11, 22, 33));
+        assert!(!super::same_dictation_destination(&original, 11, 22, 34));
+        assert!(!super::same_dictation_destination(&missing, 12, 22, 0));
+        assert!(!super::same_dictation_destination(&missing, 11, 23, 0));
+    }
+
+    #[test]
+    fn post_paste_plan_never_wipes_unconfirmed_clipboard() {
+        use super::{post_paste_plan, PostPastePlan};
+        assert_eq!(
+            post_paste_plan(true, true),
+            PostPastePlan::ConfirmAndRestore
+        );
+        assert_eq!(
+            post_paste_plan(true, false),
+            PostPastePlan::ConfirmAndRestore
+        );
+        assert_eq!(post_paste_plan(false, true), PostPastePlan::KeepOnClipboard);
+        assert_eq!(
+            post_paste_plan(false, false),
+            PostPastePlan::LeaveNewerClipboard
+        );
     }
 
     #[test]
@@ -1309,6 +1545,12 @@ mod platform {
             Some(Ok(super::PasteOutcome::Confirmed))
         );
         assert_eq!(read(), format!("Intro|{email}after"));
+        assert!(native_field_matches(edit, &format!("Intro|{email}after")));
+        assert!(!native_field_matches(edit, &format!("Intro|{email}")));
+        assert!(!native_field_matches(
+            edit,
+            &format!("Changed|{email}after")
+        ));
         // Simulate foreground loss just after dispatch. The fixture receives
         // the text exactly once, but the returned outcome must be unverified.
         edit_message(edit, EM_SETSEL, 0, 0).unwrap();
@@ -1326,6 +1568,15 @@ mod platform {
         edit_message(edit, EM_SETREADONLY, 1, 0).unwrap();
         assert!(native_edit(edit, "blocked", || true).unwrap().is_err());
         assert_eq!(read(), format!("!Intro|{email}after"));
+        edit_message(edit, EM_SETREADONLY, 0, 0).unwrap();
+        // Replace the full verified draft in one edit without a destructive clear.
+        assert!(native_field_matches(edit, &format!("!Intro|{email}after")));
+        edit_message(edit, EM_SETSEL, 0, -1).unwrap();
+        assert_eq!(
+            native_edit(edit, "Friday at 4 PM", || true),
+            Some(Ok(super::PasteOutcome::Confirmed))
+        );
+        assert_eq!(read(), "Friday at 4 PM");
         unsafe { DestroyWindow(edit).unwrap() };
     }
 
@@ -1717,6 +1968,31 @@ pub fn signal_existing_instance_with_view(_control: bool) {}
 #[cfg(not(windows))]
 pub fn register_protocol_handler() -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(windows)]
+pub use platform::{
+    can_revise, draft_matches, refresh_action_destination, review_enter, select_previous,
+};
+#[cfg(not(windows))]
+pub fn refresh_action_destination(_: &TargetWindow) -> Option<TargetWindow> {
+    None
+}
+#[cfg(not(windows))]
+pub fn can_revise(_: &TargetWindow, _: &TargetWindow, _: &str) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn draft_matches(_: &TargetWindow, _: &str) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn select_previous(_: &TargetWindow, _: &TargetWindow, _: &str) -> Option<TargetWindow> {
+    None
+}
+#[cfg(not(windows))]
+pub fn review_enter(_: &TargetWindow, _: &str, _: u64) -> &'static str {
+    "Not sent"
 }
 
 #[cfg(test)]

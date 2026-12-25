@@ -1,8 +1,60 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AccountAvatar } from "../components/ControlAccount";
 import { formatClock } from "../lib/format";
 import type { AuthStatus, ControlAuditEntry, CustomApp, DiscoveredApp } from "../types";
+
+function ControlMemory({ activity, busy }: { activity: ControlAuditEntry[]; busy: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [memory, setMemory] = useState<{drafts: string[]; suggestion: string | null}>();
+  const drafts = memory?.drafts ?? [];
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!open) { setMemory(undefined); return; }
+    let active = true;
+    const refresh = () => void invoke<NonNullable<typeof memory>>("recent_control_drafts")
+      .then(rows => { if (active) setMemory(rows); })
+      .catch(() => { if (active) { setMemory(undefined); setNotice("Couldn’t load drafts."); } });
+    refresh();
+    const timer = window.setInterval(refresh, 10000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [open, activity]);
+
+  async function forget() {
+    try {
+      await invoke("forget_control_memory");
+      setMemory(undefined);
+      setNotice("Control memory cleared.");
+    } catch { setNotice("Couldn’t clear memory. Try again."); }
+  }
+  return <section className="settings-section control-section control-writing">
+    <div className="settings-section-head">
+      <h2 className="settings-heading">Write with Control</h2>
+      <p className="meta-line">Click in a text field. Say “Draft a meeting reminder”, “Make it shorter” or “Copy it to the clipboard”. Say “Type exactly” for dictation.</p>
+    </div>
+    <details onToggle={event => { setOpen(event.currentTarget.open); setNotice(""); }}>
+      <summary>Recent drafts &amp; memory</summary>
+      <p className="meta-line">Up to four recent commands and four drafts stay in this session for 10 minutes each. Relevant context can go to your AI provider. Say “Yes” within 90 seconds to accept an edit in the original field. Try “Combine both drafts” or “Copy the previous reply”. Sending needs a separate confirmation.</p>
+      {memory?.suggestion && <div className="control-edit-tip">
+        <strong>{memory.suggestion}</strong>
+        <span>Return to the draft and say “Yes” in Control.</span>
+      </div>}
+      {drafts.map((draft, index) => <div className="control-memory-item" key={index}>
+        <div><strong>{index === 0 ? "Latest draft" : `Draft ${index + 1} · earlier`}</strong>
+          <button type="button" className="btn-link" onClick={async () => {
+            try { await navigator.clipboard.writeText(draft); setNotice("Draft copied."); }
+            catch { setNotice("Select the draft and press Ctrl+C."); }
+          }}>Copy draft</button>
+        </div>
+        <p>{draft}</p>
+      </div>)}
+      <div className="actions-inline">
+        <button type="button" className="btn-soft" disabled={busy} onClick={forget}>Clear Control memory</button>
+        <span role="status" className="meta-line">{notice || (!drafts.length ? "No recent drafts." : "")}</span>
+      </div>
+    </details>
+  </section>;
+}
 
 export function ControlView({
   voice,
@@ -91,7 +143,7 @@ export function ControlView({
           <div>
             <h1 className="view-title">Control</h1>
             <p className="view-sub">
-              Open apps and manage files by voice. Try “Open Calculator”.
+              Open apps, dictate and draft replies without switching modes.
             </p>
           </div>
           {voice}
@@ -106,6 +158,7 @@ export function ControlView({
       </header>
 
       <div className="control-sections">
+        <ControlMemory activity={controlLog} busy={busy} />
         <section className="settings-section control-section" aria-label="Find apps">
           <div className="settings-section-head">
             <h2 className="settings-heading">Find apps</h2>

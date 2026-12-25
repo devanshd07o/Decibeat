@@ -373,10 +373,40 @@ pub async fn auth_sign_in(app: AppHandle) -> Result<crate::auth::AuthStatus, Str
 }
 
 #[tauri::command]
+pub fn recent_control_drafts(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let mut memory = state
+        .control_memory
+        .lock()
+        .map_err(|_| "Control memory unavailable.")?;
+    let session = crate::auth::control_session().ok_or("Sign in to Control first.")?;
+    let current = memory.current(session);
+    let drafts: Vec<_> = current
+        .drafts
+        .iter()
+        .rev()
+        .filter(|(draft, _, _)| !draft.was_clarification)
+        .map(|(draft, _, _)| &draft.reply)
+        .collect();
+    Ok(serde_json::json!({"drafts":drafts,"suggestion":current.pending_question()}))
+}
+
+#[tauri::command]
+pub fn forget_control_memory(state: State<'_, AppState>) -> Result<(), String> {
+    *state
+        .control_memory
+        .lock()
+        .map_err(|_| "Control memory unavailable.")? = Default::default();
+    Ok(())
+}
+
+#[tauri::command]
 pub fn auth_sign_out(app: AppHandle) -> crate::auth::AuthStatus {
     let st = crate::auth::sign_out();
     controller::clear_pending_control(&app);
     let state = app.state::<AppState>();
+    if let Ok(mut memory) = state.control_memory.lock() {
+        *memory = Default::default();
+    }
     if let Some(cfg) = state.reconcile_active_mode() {
         controller::emit_settings(&app, cfg);
     }

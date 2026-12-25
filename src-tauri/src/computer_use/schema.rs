@@ -31,6 +31,8 @@ pub struct AgentTurn {
     pub message: String,
     #[serde(default)]
     pub steps: Vec<ControlAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing: Option<super::writing::Writing>,
 }
 
 fn default_status_done() -> AgentStatus {
@@ -828,8 +830,9 @@ fn extract_json_slice(raw_output: &str) -> &str {
 
 pub fn parse_and_validate_turn(raw_output: &str) -> Result<AgentTurn, String> {
     let slice = extract_json_slice(raw_output);
-    let mut parsed: AgentTurn = serde_json::from_str(slice)
-        .map_err(|err| format!("AI returned an unsupported action plan ({err})."))?;
+    let mut parsed: AgentTurn = serde_json::from_str(slice).map_err(|_| {
+        "AI returned an unsupported action plan. Try one step at a time.".to_owned()
+    })?;
     if parsed.steps.len() > MAX_PLAN_STEPS {
         return Err(format!(
             "Plan exceeds safe limit of {MAX_PLAN_STEPS} steps."
@@ -847,8 +850,11 @@ pub fn parse_and_validate_turn(raw_output: &str) -> Result<AgentTurn, String> {
         }
         validated.push(clean);
     }
+    if let Some(writing) = &parsed.writing {
+        writing.validate(parsed.status, &validated)?;
+    }
     match parsed.status {
-        AgentStatus::Continue if validated.is_empty() => {
+        AgentStatus::Continue if validated.is_empty() && parsed.writing.is_none() => {
             return Err("AI requested continue with zero actions.".to_string());
         }
         AgentStatus::Unsupported => {
@@ -878,8 +884,9 @@ pub fn parse_and_validate_turn(raw_output: &str) -> Result<AgentTurn, String> {
 
 pub fn parse_and_validate_plan(raw_output: &str) -> Result<ControlPlan, String> {
     let slice = extract_json_slice(raw_output);
-    let parsed: ControlPlan = serde_json::from_str(slice)
-        .map_err(|err| format!("AI returned an unsupported action plan ({err})."))?;
+    let parsed: ControlPlan = serde_json::from_str(slice).map_err(|_| {
+        "AI returned an unsupported action plan. Try one step at a time.".to_owned()
+    })?;
     validate_plan(parsed)
 }
 

@@ -239,6 +239,8 @@ pub fn run() {
             ipc::auth_status,
             ipc::auth_sign_in,
             ipc::auth_sign_out,
+            ipc::recent_control_drafts,
+            ipc::forget_control_memory,
             ipc::open_decibeat_link,
             ipc::ask_decibeat_help,
             ipc::set_autostart_enabled,

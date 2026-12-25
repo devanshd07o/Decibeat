@@ -23,6 +23,8 @@ with sync_playwright() as p:
   const data=window.fixture={capabilities:{hasSpeech:true,hasLlm:true,actionModeReady:true,noteAiReady:true},settings,appName:'Decibeat',version:'0.5.8',os:'windows',arch:'x86_64',availableHotkeys:[settings.hotkey,settings.rawHotkey,'F9'],hotkeyConflicts:ready?['F9']:[],availableGeminiModels:[settings.primaryModel,settings.fallbackModel],availableGroqModels:[settings.groqModel],availableSpeechModels:[],catalog:Object.fromEntries(providers.map(s=>[s,[]])),vault:Object.fromEntries(providers.map(s=>[s,{configured:ready&&['gemini','groq'].includes(s),keyCount:ready?1:0,environmentFallback:s==='gemini',source:ready?'vault':'none'}])),workspace:{history:ready?history:[],snippets:[{id:1,trigger:'/thanks',expansion:'Thanks for the update. I’ll review it today.'},{id:2,trigger:'/meet',expansion:'Are you free for a quick call tomorrow morning?'}],styles:['Chat','Email','Code'].map((name,id)=>({id,name,enabled:true,instruction:'',appKeywords:name})),notes:ready?[{id:34,title:'Example note',body:'Review the agenda',tags:[],timestampMs:Date.now(),pinned:false}]:[],controlLog:[],customApps:[],stats:{totalSessions:3,totalWords:30,estimatedMinutesSaved:1},pets:{xp:120,days:[],selected:0,until:[]}},status:{phase:'idle',recordingElapsedMs:0,audioLevel:0}};
   if(location.search){const [on,source]=location.search.slice(1).split('-');settings.groqEnabled=on==='1';data.vault.groq.source=source;data.vault.groq.configured=source!=='none'}
   window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},transformCallback:()=>1,unregisterCallback:()=>{},invoke:async (c,a)=>{calls.push(c);
+    if(c==='recent_control_drafts') return window.forgot?{drafts:[],suggestion:null}:{drafts:['Prototype review on Friday.','Please join the prototype review on Friday at 4:30 PM.'],suggestion:'Restore 4:30 PM?'};
+    if(c==='forget_control_memory'){window.forgot=true;return true;}
     if(c==='get_hotkey_conflicts')return [];
     if(c==='search_installed_apps')return a.query==='calc'?[{name:'Calculator',target:'calc.exe',source:'Windows'}]:[];
     if(c==='delete_note'){if(a.id!==34)throw Error('wrong id');return {...data.workspace,notes:[]}}
@@ -162,6 +164,19 @@ with sync_playwright() as p:
    btn('Find apps').click()
    page.get_by_text('Calculator',exact=True).wait_for()
    capture('control-signed-in')
+   page.locator('.control-writing summary').click()
+   page.get_by_text('Latest draft',exact=True).wait_for()
+   assert page.locator('.control-memory-item').count()==2
+   assert page.locator('.control-edit-tip strong').inner_text()=='Restore 4:30 PM?'
+   btn('Copy draft').click()
+   assert page.evaluate("copied==='Prototype review on Friday.'")
+   capture('control-memory')
+   small('control-memory-small')
+   btn('Clear Control memory').click()
+   page.get_by_text('Control memory cleared.').wait_for()
+   assert page.locator('.control-memory-item').count()==0
+   assert page.locator('.control-edit-tip').count()==0
+   print('PASS Control memory, latest and previous drafts, copy and clear')
    small('account-small')
    btn('Sign out').click()
    page.get_by_role('dialog').wait_for()
